@@ -1433,3 +1433,141 @@ def test_clock_http_date_fallback_and_bot_login_pause():
     assert res_bot.status == RunStatus.DRY_RUN_DONE
     assert len(pauses) == 1
     assert "登录" in pauses[0]
+
+
+# ---------------------------------------------------------------------------
+# 9. 表演者/演出名称（--artist / keyword）防买错保护与首页搜演测试
+# ---------------------------------------------------------------------------
+
+
+def test_bot_wrong_artist_guard_aborts_before_buying():
+    cfg = TicketConfig(
+        keyword="周杰伦",
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        max_retries=1,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = ProbingFakeDriver({(785, 1441): "680"})
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res = bot.run()
+
+    assert res.status == RunStatus.FAILED
+    assert "防买错演出保护" in res.message
+    assert (785, 1441) not in drv.clicks
+    assert (949, 2479) not in drv.clicks
+
+
+def test_bot_matching_artist_passes_guard():
+    cfg = TicketConfig(
+        keyword="测试演唱会",
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    pdrv = ProbingFakeDriver({(785, 1441): "680"})
+    bot = DamaiU2Bot(cfg, driver=pdrv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res = bot.run()
+
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert (785, 1441) in pdrv.clicks
+
+
+def test_cli_artist_and_auto_search_flags(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeBot:
+        def __init__(self, cfg):
+            captured["cfg"] = cfg
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", FakeBot)
+    assert cli.main_buy(["--artist", "周杰伦", "--auto-search", "--dry-run"]) == 0
+    cfg = captured["cfg"]
+    assert isinstance(cfg, TicketConfig)
+    assert cfg.keyword == "周杰伦"
+    assert cfg.auto_navigate_from_home is True
+
+    # 验证 config.from_dict 支持 artist 别名
+    cfg_alias = TicketConfig.from_dict({"artist": "林俊杰", "price": "680", "users": ["Attendee1"]})
+    assert cfg_alias.keyword == "林俊杰"
+
+
+def test_home_navigation_switches_from_mine_and_prefers_city_match():
+    mine_tab_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/id_pioneer_home_tab_container"
+            class="android.widget.FrameLayout" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[0,2388][1216,2584]">
+        <node index="0" text="首页" resource-id="cn.damai:id/pioneer_home_tab_container_1"
+              class="android.view.ViewGroup" clickable="true" selected="false" checked="false" enabled="true"
+              bounds="[0,2388][242,2584]" />
+      </node>
+    </hierarchy>
+    """
+    home_search_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="搜索" resource-id="cn.damai:id/homepage_header_search_btn"
+            class="android.widget.TextView" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,120][500,200]" />
+    </hierarchy>
+    """
+    search_results_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="周杰伦 嘉年华世界巡回演唱会 上海站" resource-id="cn.damai:id/ll_search_item"
+            class="android.widget.LinearLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[50,300][900,450]" />
+      <node index="1" text="周杰伦 嘉年华世界巡回演唱会 深圳站" resource-id="cn.damai:id/ll_search_item"
+            class="android.widget.LinearLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[50,500][900,650]" />
+    </hierarchy>
+    """
+
+    class HomeSearchDriver(FakeU2Driver):
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.sent_keys = []
+
+        def send_keys(self, text, clear=False):
+            self.sent_keys.append((text, clear))
+
+    cfg = TicketConfig(
+        keyword="周杰伦",
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        auto_navigate_from_home=True,
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = HomeSearchDriver(
+        [
+            mine_tab_xml,       # 前台检测
+            mine_tab_xml,       # _maybe_navigate_from_home 在“我的”页 -> 点“首页”Tab
+            home_search_xml,    # 切回首页找到搜索按钮
+            search_results_xml, # 搜索结果同时包含上海站和深圳站
+            ORDER_CONFIRM_XML,  # 进入目标页直达确认订单
+            ORDER_CONFIRM_XML,
+            ORDER_CONFIRM_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res = bot.run()
+
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert ("周杰伦", True) in drv.sent_keys
+    # 必须点击深圳站(475, 575)，而非上海站(475, 375)
+    assert (475, 575) in drv.clicks
+    assert (475, 375) not in drv.clicks

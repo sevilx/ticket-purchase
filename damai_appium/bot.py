@@ -38,6 +38,7 @@ from damai_appium.matcher import (
     find_fallback_date_node,
     get_container_clickable_items,
     get_selected_bottom_price,
+    get_show_title,
     parse_hierarchy_xml,
 )
 
@@ -376,8 +377,35 @@ class DamaiU2Bot:
             else:
                 pass
 
+    def _verify_show_matches_keyword(
+        self,
+        nodes: list[UiNode],
+        steps: list[str],
+        metrics: dict[str, Any],
+    ) -> RunResult | None:
+        """若配置了表演者/演出名称（keyword），核对当前页面演出标题防止抢错其他艺人的演出。"""
+        kw = self.config.keyword.strip()
+        if not kw:
+            return None
+        title = get_show_title(nodes).strip()
+        if not title or title in ("专属推荐", "动态"):
+            return None
+        title_lower = title.lower()
+        tokens = [t.lower() for t in kw.split() if t.strip()]
+        if tokens and not all(tok in title_lower for tok in tokens):
+            return RunResult(
+                status=RunStatus.FAILED,
+                message=(
+                    f"防买错演出保护触发：当前手机打开的演出是『{title}』，"
+                    f"与目标表演者『{kw}』不符，已中止！请先打开目标演出或加上 --auto-search。"
+                ),
+                steps=steps,
+                metrics=metrics,
+            )
+        return None
+
     def _maybe_navigate_from_home(self, steps: list[str]) -> None:
-        """可选：从首页搜索关键词进入目标演出详情页。"""
+        """可选：从首页（或切回首页）按表演者与城市自动搜索进入目标演出详情页。"""
         if not (self.config.auto_navigate_from_home and self.config.keyword):
             return
         drv = self._ensure_driver()
@@ -391,21 +419,47 @@ class DamaiU2Bot:
             resource_ids=("cn.damai:id/homepage_header_search_btn",),
             text_contains=("搜索",),
         )
+        if search_btn is None and state == PageState.HOME_OR_MINE_PAGE:
+            home_tab = self._find_first_node(
+                nodes,
+                resource_ids=("cn.damai:id/pioneer_home_tab_container_1",),
+                texts=("首页",),
+            )
+            if home_tab is not None and self._click_node(home_tab):
+                self._sleep(0.4)
+                nodes = self._dump_nodes()
+                search_btn = self._find_first_node(
+                    nodes,
+                    resource_ids=("cn.damai:id/homepage_header_search_btn",),
+                    text_contains=("搜索",),
+                )
+
         if search_btn and self._click_node(search_btn):
             self._sleep(0.5)
             drv.send_keys(self.config.keyword, clear=True)
             self._sleep(0.6)
             nodes = self._dump_nodes()
-            first_item = self._find_first_node(
-                nodes,
-                resource_ids=(
-                    "cn.damai:id/ll_search_item",
-                    "cn.damai:id/search_v2_suggest_recycler",
-                ),
-                text_contains=(self.config.keyword,),
-            )
-            if first_item:
-                self._click_node(first_item)
+
+            target_item: UiNode | None = None
+            if self.config.city:
+                for n in nodes:
+                    if not n.enabled or n.bounds is None:
+                        continue
+                    txt = f"{n.combined_text} {n.subtree_text}"
+                    if self.config.keyword in txt and self.config.city in txt:
+                        target_item = n
+                        break
+            if target_item is None:
+                target_item = self._find_first_node(
+                    nodes,
+                    resource_ids=(
+                        "cn.damai:id/ll_search_item",
+                        "cn.damai:id/search_v2_suggest_recycler",
+                    ),
+                    text_contains=(self.config.keyword,),
+                )
+            if target_item:
+                self._click_node(target_item)
                 self._sleep(0.6)
                 self._record_step(steps, f"从首页搜索进入：{self.config.keyword}")
 
@@ -568,6 +622,11 @@ class DamaiU2Bot:
             if state == PageState.SKU_SELECT_PAGE:
                 break
             self._sleep(poll_sec)
+
+        # 0. 若配置了表演者/演出名称，先核对标题防止买错演出
+        show_err = self._verify_show_matches_keyword(nodes, steps, metrics)
+        if show_err is not None:
+            return show_err
 
         # 1. 选择场次/日期
         if self.config.date or self.config.date_index is not None:

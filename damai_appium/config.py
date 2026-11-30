@@ -200,7 +200,7 @@ class TicketConfig:
                 ) from exc
 
         if self.auto_navigate_from_home and not self.keyword.strip():
-            raise ValueError("配置错误：开启 auto_navigate_from_home 时必须同时填写搜索 keyword（演出或艺人名称）。")
+            raise ValueError("配置错误：开启 auto_navigate_from_home 时必须同时填写表演者/演出名称（keyword / artist）。")
 
         if not (0 <= self.lead_time_ms <= 2000):
             raise ValueError("配置错误：lead_time_ms 必须在 0 到 2000 毫秒之间。")
@@ -233,7 +233,7 @@ class TicketConfig:
         cfg = cls(
             device_serial=_opt_str(raw.get("device_serial")),
             package_name=str(raw.get("package_name") or "cn.damai").strip(),
-            keyword=str(raw.get("keyword") or "").strip(),
+            keyword=str(raw.get("keyword") or raw.get("artist") or "").strip(),
             city=str(raw.get("city") or "").strip(),
             date=str(raw.get("date") or "").strip(),
             date_index=raw.get("date_index"),

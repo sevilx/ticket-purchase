@@ -127,7 +127,7 @@ def run_env_check(config_path: str | Path | None = None) -> int:
         cfg = load_config(cfg_target)
         print(f"[3/5] 配置文件：✅ 校验通过 -> {cfg_target}")
         print(
-            f"      目标参数：城市={cfg.city or '(未限制)'} | 日期={cfg.date or '(未限制)'} | "
+            f"      目标参数：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '(未限制)'} | 日期={cfg.date or '(未限制)'} | "
             f"票档={cfg.price or f'index={cfg.price_index}'} | "
             f"观演人={','.join(cfg.users) or '(未设置)'} ({cfg.effective_ticket_count}张) | "
             f"付款停手={'提交后进入收银台停手' if cfg.if_commit_order else '停在提交订单前'}"

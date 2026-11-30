@@ -13,7 +13,7 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 3. **Never Modify Phone System Settings**: Never switch the phone IME/keyboard, disable window animations, or force-kill Damai (`stop=True` is forbidden).
 4. **PII Protection Before Git Push**: Never commit or push real attendee names, phone numbers, or device serials in `damai_appium/config.jsonc` or tests. Always sanitize `"users"` back to placeholders such as `["Attendee1"]` before any `git commit` / `git push`.
 5. **Android 17 Compatibility**: Never call `driver.info` (raises `ApplicationSharedMemory not initialized`) and never rely solely on `driver.app_current()` (can lag behind the active window). Use `fast_dump_hierarchy(driver)` and XML package checks instead.
-6. **Damai UI Language Rule**: The Damai Android app **only has a Simplified Chinese UI** (no English version). When writing `city`, `price`, `users`, or `keyword`, **always keep the exact Chinese text shown in Damai** (for example `"深圳"`, `"看台680元"`, `"张三"` — never translate `"深圳"` into `"Shenzhen"`).
+6. **Damai UI Language Rule**: The Damai Android app **only has a Simplified Chinese UI** (no English version). When writing `keyword` (`artist`), `city`, `price`, or `users`, **always keep the exact Chinese text shown in Damai** (for example `"周杰伦"`, `"深圳"`, `"看台680元"`, `"张三"` — never translate `"深圳"` into `"Shenzhen"`).
 
 ---
 
@@ -22,23 +22,27 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 ### A. Update Purchase Info for the User（购票信息填写与示例）
 
 #### Field Mapping（核心字段中文对照表）
-| Config Key | 中文含义 | 填写要求与真实示例 |
+| Config Key / CLI Flag | 中文含义 | 填写要求与真实示例 |
 | :--- | :--- | :--- |
-| `city` | 演出城市 | 必须填大麦页面显示的中文城市名，如 `"深圳"`、`"上海"`、`"广州"` |
-| `date` | 演出日期/场次 | 建议 `YYYY-MM-DD` 格式，如 `"2026-12-31"`（自动兼容 `2026.12.31`、`12月31日`） |
-| `date_index` | 隐藏日期场次索引 | 从 `0` 开始；单场演出填 `null` 自动选中，多场隐藏日期时先跑 `damai-inspect` 确认顺序 |
-| `price` | 目标票档价格 | 填中文票档或精确数字（带数字边界，不会把 `1680` 误选成 `680`），如 `"看台680元"`、`"内场1280元"` |
-| `price_index` | 票档索引兜底 | 设为 `null` 时会自动跳过「缺货登记」并用底部实时单价 `tv_price` 核验；也可填整数 `0, 1, 2...` |
-| `users` | 实名观演人姓名 | 须与大麦 App「常用观演人」中已绑定的实名完全一致，如 `["张三"]` 或 `["张三", "李四"]` |
+| `keyword` (或 `artist`) / `--artist` | **表演者 / 演出名称** | 如 `"周杰伦"`、`"潘玮柏"`、`"林俊杰"`。填了之后具备双重作用：① 选票前核对演出标题防止抢错别人的演出；② 配合 `auto_navigate_from_home: true` 或 `--auto-search` 从首页自动搜演进入 |
+| `auto_navigate_from_home` / `--auto-search` | 是否从首页自动搜索 | `false`（推荐）：提前手动在手机打开目标演出页最稳最快；`true`：自动按 `keyword` + `city` 从首页搜索进入 |
+| `city` / `--city` | 演出城市 | 必须填大麦页面显示的中文城市名，如 `"深圳"`、`"上海"`、`"广州"` |
+| `date` / `--date` | 演出日期/场次 | 建议 `YYYY-MM-DD` 格式，如 `"2026-12-31"`（自动兼容 `2026.12.31`、`12月31日`） |
+| `date_index` / `--date-index` | 隐藏日期场次索引 | 从 `0` 开始；单场演出填 `null` 自动选中，多场隐藏日期时先跑 `damai-inspect` 确认顺序 |
+| `price` / `--price` | 目标票档价格 | 填中文票档或精确数字（带数字边界，不会把 `1680` 误选成 `680`），如 `"看台680元"`、`"内场1280元"` |
+| `price_index` / `--price-index` | 票档索引兜底 | 设为 `null` 时会自动跳过「缺货登记」并用底部实时单价 `tv_price` 核验；也可填整数 `0, 1, 2...` |
+| `users` / `--users` | 实名观演人姓名 | 须与大麦 App「常用观演人」中已绑定的实名完全一致，如 `["张三"]` 或 `["张三", "李四"]` |
 | `ticket_count` | 购买张数 | `null` 表示自动等于 `users` 人数（如 1 人即 1 张） |
 | `if_commit_order` | 是否自动点提交订单 | `true`：自动点提交并进入付款页停手；`false`：停在确认订单页不提交 |
-| `start_time` | 定时开抢时间 | 格式 `"YYYY-MM-DD HH:MM:SS"`，如 `"2026-12-01 12:00:00"`；立即运行填 `null` |
-| `lead_time_ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒，建议先运行 `uv run damai-clock` 测算后填入推荐值 |
-| `watch_mode` | 余票/回流监控开关 | `true`：缺货时自动刷新等待回流放票；`false`：常规单次抢票 |
+| `start_time` / `--start-time` | 定时开抢时间 | 格式 `"YYYY-MM-DD HH:MM:SS"`，如 `"2026-12-01 12:00:00"`；立即运行填 `null` |
+| `lead_time_ms` / `--lead-ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒，建议先运行 `uv run damai-clock` 测算后填入推荐值 |
+| `watch_mode` / `--watch` | 余票/回流监控开关 | `true`：缺货时自动刷新等待回流放票；`false`：常规单次抢票 |
 
 #### Option 1 — Pass CLI overrides directly（单次命令行传参，推荐，不污染仓库配置）
 ```bash
 uv run damai-buy \
+  --artist "周杰伦" \
+  --auto-search \
   --city "深圳" \
   --date "2026-12-31" \
   --price "看台680元" \
@@ -51,7 +55,7 @@ uv run damai-buy \
 {
   "device_serial": null,                 // 仅连 1 台 USB 手机时留空即可自动识别
   "package_name": "cn.damai",
-  "keyword": "",                         // 推荐提前在手机打开目标演出详情页，留空即可
+  "keyword": "周杰伦",                   // 表演者/演出名称（如 "周杰伦"）；留空则默认操作当前已打开的演出
   "city": "深圳",                        // 城市：务必与大麦中文界面一致
   "date": "2026-12-31",                  // 日期场次：2026-12-31
   "date_index": null,                    // 单场填 null 自动选；多场隐藏日期时填 0,1,2...
@@ -60,7 +64,7 @@ uv run damai-buy \
   "users": ["张三"],                     // 观演人实名（推公开仓库前务必脱敏为占位符）
   "ticket_count": null,                  // 留空 null 自动按观演人数量购买
   "if_commit_order": true,               // 提交后进入付款/待付款页面立即停手交由人工付款
-  "auto_navigate_from_home": false,
+  "auto_navigate_from_home": false,      // false=已手动打开演出页直接抢（最快）；true=从首页搜索 keyword 进入
   "start_time": "2026-12-01 12:00:00",   // 定时开抢时间；立即试跑请设为 null
   "sync_server_time": true,              // 自动对齐大麦官方 MTOP 服务器毫秒时间
   "lead_time_ms": 80,                    // 开抢提前量（毫秒），可运行 uv run damai-clock 获取
@@ -93,10 +97,10 @@ uv run damai-inspect --save-xml current_page.xml
 uv run damai-buy --dry-run
 
 # 2. Timed drop with MTOP server clock sync & hot-coordinate pre-lock
-uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80
+uv run damai-buy --artist "周杰伦" --start-time "2026-12-01 12:00:00" --lead-ms 80
 
 # 3. Continuous restock watch mode (jittered refresh until tickets return or Ctrl+C)
-uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
+uv run damai-buy --artist "周杰伦" --watch --watch-interval 2.0 --watch-minutes 30
 ```
 
 ### D. Development & Verification Commands
@@ -110,14 +114,14 @@ The test suite enforces `>= 80%` branch+line coverage on `damai_appium`.
 
 ## 3. Ready-to-Use Prompts for Users（可直接复制给 Antigravity / Codex 使用的中文提示词）
 
-### 提示词 1 — 配置购票信息并先跑演练彩排
-> 请先阅读本仓库的 `AGENTS.md`。帮我配置并演练大麦手机端购票：城市填 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。请先运行 `uv run damai-check` 检查手机 USB 连接和大麦状态，在我手机停在目标演出页面后，用 `--dry-run` 演练运行 `uv run damai-buy` 到确认订单页停手（不要点提交订单），并把每一步结果汇报给我。
+### 提示词 1 — 配置表演者与购票信息并先跑演练彩排
+> 请先阅读本仓库的 `AGENTS.md`。我要抢 `"周杰伦"` 的演唱会门票，帮我配置并演练大麦手机端购票：表演者填 `"周杰伦"`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。请先运行 `uv run damai-check` 检查手机 USB 连接和大麦状态；如果我手机还没点进演出页，可以加上 `--auto-search` 从首页自动搜索进入，然后用 `--dry-run` 演练运行 `uv run damai-buy` 到确认订单页停手（不要点提交订单），并把每一步结果汇报给我。
 
 ### 提示词 2 — 大麦官方毫秒校时 + 定时极速开抢
-> 请先阅读 `AGENTS.md`。先帮我运行 `uv run damai-clock` 测算本机与大麦官方 MTOP 服务器的时钟偏移和推荐 `lead_time_ms`。然后用命令启动定时极速抢票：开抢时间 `"2026-12-01 12:00:00"`，提前量填刚才测出的推荐 `--lead-ms`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。如果弹出滑块验证或在线选座请提醒我手划，进入付款/待付款界面后立刻停手让我自己付款。
+> 请先阅读 `AGENTS.md`。我要抢 `"周杰伦"` 的票，请先帮我运行 `uv run damai-clock` 测算本机与大麦官方 MTOP 服务器的时钟偏移和推荐 `lead_time_ms`。然后用命令启动定时极速抢票：表演者 `--artist "周杰伦"`，开抢时间 `"2026-12-01 12:00:00"`，提前量填刚才测出的推荐 `--lead-ms`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。如果弹出滑块验证或在线选座请提醒我手划，进入付款/待付款界面后立刻停手让我自己付款。
 
 ### 提示词 3 — 开启余票 / 回流票持续监控
-> 请先阅读 `AGENTS.md`。当前演出票档暂时缺货，请帮我用 `--watch` 模式持续监控余票和回流票：日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`，刷新间隔 `2.0` 秒，最长监控 `30` 分钟（命令示例：`uv run damai-buy --city "深圳" --date "2026-12-31" --price "看台680元" --users "张三" --watch --watch-interval 2.0 --watch-minutes 30`）。一旦抢进付款页请立刻响铃提醒我，不要自动付款。
+> 请先阅读 `AGENTS.md`。当前 `"周杰伦"` 深圳站门票暂时缺货，请帮我用 `--watch` 模式持续监控余票和回流票：表演者 `"周杰伦"`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`，刷新间隔 `2.0` 秒，最长监控 `30` 分钟（命令示例：`uv run damai-buy --artist "周杰伦" --city "深圳" --date "2026-12-31" --price "看台680元" --users "张三" --watch --watch-interval 2.0 --watch-minutes 30`）。一旦抢进付款页请立刻响铃提醒我，不要自动付款。
 
 ### 提示词 4 — 大麦 App 改版或选票异常排查
-> 请先阅读 `AGENTS.md`。我手机目前停在大麦的异常/选票界面，请在不点击手机屏幕的前提下运行 `uv run damai-inspect --save-xml current_page.xml` 抓取页面结构，帮我分析控件 ID、隐藏文本或「缺货登记」标签是否变化，必要时安全更新 `damai_appium/matcher.py` 并补充单元测试通过 `uv run pytest`。
+> 请先阅读 `AGENTS.md`。我手机目前停在 `"周杰伦"` 演出的异常/选票界面，请在不点击手机屏幕的前提下运行 `uv run damai-inspect --save-xml current_page.xml` 抓取页面结构，帮我分析演出标题、控件 ID、隐藏文本或「缺货登记」标签是否变化，必要时安全更新 `damai_appium/matcher.py` 并补充单元测试通过 `uv run pytest`。

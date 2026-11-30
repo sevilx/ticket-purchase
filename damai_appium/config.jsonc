@@ -5,8 +5,8 @@
   // 大麦 App 包名（默认 cn.damai）
   "package_name": "cn.damai",
 
-  // 演出或艺人搜索关键词；推荐先手动打开手机大麦 App 进入目标演出详情页，留空即可
-  // 若希望脚本从首页自动搜索进入，请填写演出名并将 auto_navigate_from_home 设为 true
+  // 表演者 / 演出名称（如 "周杰伦"、"潘玮柏"；等价于命令行 --artist / --keyword）
+  // 填写后具备双重作用：1) 选票前核对演出标题防止抢错别人的演出；2) 配合 auto_navigate_from_home=true 或 --auto-search 从首页自动搜索进入
   "keyword": "",
 
   // 目标城市（示例：深圳）

@@ -34,8 +34,8 @@ Set your target `city`, `date`, `price`, and `users` in `damai_appium/config.jso
 Open the target event page on your phone, then run:
 
 ```bash
-# 1. Dry run (stops before Submit Order)
-uv run damai-buy --city "Shenzhen" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
+# 1. Dry run (stops before Submit Order; add --auto-search if starting from Damai home)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
 
 # 2. Scheduled drop with MTOP server clock sync
 uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80

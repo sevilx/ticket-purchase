@@ -20,7 +20,9 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
    - Uses compressed XML hierarchy dumps (`compressed=True, pretty=False`) and 20 ms event-driven polling.
 4. **Adaptive Hidden-Text Price Probing & Misbuy Guard**:
    - Automatically skips nested out-of-stock cards, probes live `cn.damai:id/tv_price` values, remembers the matched index across retries, and aborts if an explicit `price_index` mismatches your target price.
-5. **Congestion Dialog Breakout**:
+5. **Wrong-Show Guard & Auto-Search (`--artist` / `--auto-search`)**:
+   - Verifies the live show title against your target artist/keyword before picking tickets to prevent buying the wrong show, or searches from the Damai home screen automatically when `--auto-search` is enabled.
+6. **Congestion Dialog Breakout**:
    - Dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
 6. **Online Seat Selection Handoff**:
    - Alerts you when an online seat map appears and automatically resumes attendee selection and submission right after you confirm your seats.
@@ -74,7 +76,7 @@ uv run damai-inspect
 uv run damai-buy --dry-run
 
 # 5. Direct CLI overrides (great for quick runs or AI agents)
-uv run damai-buy --city "Shenzhen" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
+uv run damai-buy --artist "<ARTIST>" --auto-search --city "<CITY>" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
 
 # 6. Scheduled drop
 uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80

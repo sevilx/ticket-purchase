@@ -82,6 +82,8 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="启动大麦 App 手机端极速选票（付款需由本人手工操作）")
     parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
     parser.add_argument("--serial", help="覆盖配置中的 device_serial", default=None)
+    parser.add_argument("--artist", "--keyword", dest="keyword", help="覆盖目标表演者/演出名称（如 周杰伦）", default=None)
+    parser.add_argument("--auto-search", action="store_true", help="从大麦首页自动搜索目标表演者并进入详情页")
     parser.add_argument("--city", help="覆盖目标城市（如 深圳）", default=None)
     parser.add_argument("--date", help="覆盖目标日期/场次（如 2026-12-31）", default=None)
     parser.add_argument("--date-index", type=int, help="覆盖隐藏日期时的场次索引（从 0 开始）", default=None)
@@ -102,6 +104,10 @@ def main_buy(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         if args.serial:
             cfg.device_serial = args.serial
+        if args.keyword is not None:
+            cfg.keyword = args.keyword.strip()
+        if args.auto_search:
+            cfg.auto_navigate_from_home = True
         if args.city is not None:
             cfg.city = args.city.strip()
         if args.date is not None:
@@ -134,8 +140,8 @@ def main_buy(argv: list[str] | None = None) -> int:
         cfg.validate()
 
         print(
-            f"🎫 任务配置：城市={cfg.city or '不限'} | 日期={cfg.date or '不限'} | "
-            f"票档={cfg.price or f'index={cfg.price_index}'} | "
+            f"🎫 任务配置：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '不限'} | "
+            f"日期={cfg.date or '不限'} | 票档={cfg.price or f'index={cfg.price_index}'} | "
             f"观演人={','.join(cfg.users)} ({cfg.effective_ticket_count}张) | "
             f"极速模式={'开启' if cfg.turbo_mode else '关闭'} | "
             f"回流监控={'开启' if cfg.watch_mode else '关闭'} | "
