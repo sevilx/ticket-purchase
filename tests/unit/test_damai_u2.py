@@ -1,0 +1,1086 @@
+# -*- coding: UTF-8 -*-
+"""
+大麦 App 手机端 uiautomator2 升级模块单元测试。
+
+覆盖范围：
+1. config.py：JSONC 注释与尾随逗号剥离（含 URL 保护）、配置校验与默认预置文件加载；
+2. matcher.py：XML 解析、日期候选展开与匹配、票价区域+数字边界防误选、索引兜底、页面状态检测；
+3. device.py：ADB 路径发现、设备选择校验与前台保护；
+4. bot.py：全流程端到端 Mock（到达付款页停手不关 App、dry_run、if_commit_order=False、滑块暂停、张数点击）；
+5. inspector.py & cli.py：层级摘要解析与 CLI 参数调度。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from damai_appium import cli, device, inspector
+from damai_appium.bot import DamaiU2Bot, RunStatus
+from damai_appium.clock import ServerClock
+from damai_appium.config import TicketConfig, load_config, strip_jsonc_comments
+from damai_appium.matcher import (
+    DEFAULT_PRICE_CONTAINER_ID,
+    PageState,
+    build_date_patterns,
+    detect_page_state,
+    extract_price_amount,
+    find_best_date_node,
+    find_best_price_node,
+    find_fallback_date_node,
+    get_container_clickable_items,
+    parse_hierarchy_xml,
+)
+
+
+# ---------------------------------------------------------------------------
+# 构造各类大麦界面 XML 夹具
+# ---------------------------------------------------------------------------
+
+DETAIL_PAGE_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="深圳" resource-id="cn.damai:id/tv_tour_city" class="android.widget.TextView"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[40,300][200,380]" />
+  <node index="1" text="广州" resource-id="cn.damai:id/tv_tour_city" class="android.widget.TextView"
+        clickable="true" selected="true" checked="false" enabled="true" bounds="[220,300][380,380]" />
+  <node index="2" text="立即购买" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+        class="android.widget.FrameLayout" clickable="true" selected="false" checked="false" enabled="true"
+        bounds="[100,2100][980,2240]" />
+</hierarchy>
+"""
+
+SKU_PAGE_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="场次" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,200][140,260]" />
+  <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.view.ViewGroup"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[20,280][1060,520]">
+    <node index="0" text="2026-12-30 周三 19:30" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[40,300][500,380]" />
+    <node index="1" text="2026.12.31 周四 19:30" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[40,400][500,480]" />
+  </node>
+  <node index="2" text="票档" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,560][140,620]" />
+  <node index="3" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[20,640][1060,1080]">
+    <node index="0" text="看台1680元" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[40,660][340,760]" />
+    <node index="1" text="看台680元 缺货登记" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[360,660][680,760]" />
+    <node index="2" text="看台680元" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[40,780][340,880]" />
+  </node>
+  <node index="4" text="" resource-id="cn.damai:id/img_jia" class="android.widget.ImageView"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[900,1200][980,1280]" />
+  <node index="5" text="确定" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[60,2100][1020,2240]" />
+</hierarchy>
+"""
+
+HIDDEN_PRICE_TEXT_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="场次" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,200][140,260]" />
+  <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[20,640][1060,1080]">
+    <node index="0" text="" content-desc="" resource-id="" class="android.widget.FrameLayout"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[40,660][340,760]" />
+    <node index="1" text="" content-desc="" resource-id="" class="android.widget.FrameLayout"
+          clickable="true" selected="false" checked="false" enabled="true" bounds="[360,660][680,760]" />
+  </node>
+</hierarchy>
+"""
+
+ORDER_CONFIRM_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="确认订单" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,100][300,180]" />
+  <node index="1" text="Attendee1" resource-id="cn.damai:id/tv_user_name" class="android.widget.CheckBox"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[80,600][300,680]" />
+  <node index="2" text="提交订单" resource-id="" class="android.widget.Button"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[600,2100][1020,2240]" />
+</hierarchy>
+"""
+
+CAPTCHA_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="安全验证" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,300][300,380]" />
+  <node index="1" text="请向右拖动滑块完成验证" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,500][600,580]" />
+</hierarchy>
+"""
+
+PAYMENT_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="收银台" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,100][260,180]" />
+  <node index="1" text="确认付款 ¥680.00" resource-id="" class="android.widget.Button"
+        clickable="true" selected="false" checked="false" enabled="true" bounds="[60,2100][1020,2240]" />
+</hierarchy>
+"""
+
+LOGIN_XML = """
+<hierarchy rotation="0">
+  <node index="0" text="手机号登录" resource-id="" class="android.widget.TextView"
+        clickable="false" selected="false" checked="false" enabled="true" bounds="[40,300][300,380]" />
+</hierarchy>
+"""
+
+
+# ---------------------------------------------------------------------------
+# 1. 配置解析与校验测试
+# ---------------------------------------------------------------------------
+
+
+def test_strip_jsonc_preserves_urls_and_strips_comments():
+    raw = """
+    {
+      // 单行注释
+      "server_url": "http://127.0.0.1:4723", /* 块注释 */
+      "city": "深圳",
+      "users": ["Attendee1",],
+    }
+    """
+    cleaned = strip_jsonc_comments(raw)
+    import json
+
+    parsed = json.loads(cleaned)
+    assert parsed["server_url"] == "http://127.0.0.1:4723"
+    assert parsed["city"] == "深圳"
+    assert parsed["users"] == ["Attendee1"]
+
+
+def test_default_repo_config_loads_user_scenario():
+    cfg = load_config()
+    assert cfg.city == "深圳"
+    assert cfg.date == "2026-12-31"
+    assert cfg.price == "看台680元"
+    assert cfg.users == ["Attendee1"]
+    assert cfg.effective_ticket_count == 1
+    assert cfg.if_commit_order is True
+
+
+def test_config_validation_rejects_invalid_values(tmp_path: Path):
+    bad_cfg = tmp_path / "bad.jsonc"
+    bad_cfg.write_text('{"price": "", "price_index": null, "users": ["Attendee1"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="price"):
+        load_config(bad_cfg)
+
+    bad_time = tmp_path / "bad_time.jsonc"
+    bad_time.write_text('{"price": "680", "users": ["Attendee1"], "start_time": "2026/12/31"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="start_time"):
+        load_config(bad_time)
+
+
+# ---------------------------------------------------------------------------
+# 2. 匹配器与页面状态检测测试
+# ---------------------------------------------------------------------------
+
+
+def test_date_patterns_and_matching():
+    patterns = build_date_patterns("2026-12-31")
+    assert patterns[0] == "2026-12-31"
+    assert "2026.12.31" in patterns
+    assert "12月31日" in patterns
+
+    nodes = parse_hierarchy_xml(SKU_PAGE_XML)
+    matched = find_best_date_node(nodes, "2026-12-31")
+    assert matched is not None
+    assert "2026.12.31" in matched.text
+    assert matched.center == (270, 440)
+
+
+def test_price_matching_avoids_1680_and_skips_sold_out():
+    nodes = parse_hierarchy_xml(SKU_PAGE_XML)
+    matched = find_best_price_node(nodes, target_price="看台680元")
+    assert matched is not None
+    # 必须跳过 index=0 的“看台1680元”和 index=1 的“看台680元 缺货登记”，选中 index=2
+    assert matched.text == "看台680元"
+    assert matched.index == 2
+    assert matched.center == (190, 830)
+
+
+def test_price_matching_falls_back_to_price_index_when_text_hidden():
+    nodes = parse_hierarchy_xml(HIDDEN_PRICE_TEXT_XML)
+    matched = find_best_price_node(nodes, target_price="看台680元", price_index=1)
+    assert matched is not None
+    assert matched.index == 1
+    assert matched.center == (520, 710)
+
+
+def test_detect_page_states():
+    assert detect_page_state(parse_hierarchy_xml(DETAIL_PAGE_XML)) == PageState.DETAIL_PAGE
+    assert detect_page_state(parse_hierarchy_xml(SKU_PAGE_XML)) == PageState.SKU_SELECT_PAGE
+    assert detect_page_state(parse_hierarchy_xml(ORDER_CONFIRM_XML)) == PageState.ORDER_CONFIRM_PAGE
+    assert detect_page_state(parse_hierarchy_xml(CAPTCHA_XML)) == PageState.CAPTCHA_OR_VERIFY
+    assert detect_page_state(parse_hierarchy_xml(PAYMENT_XML)) == PageState.PAYMENT_PAGE
+    assert detect_page_state(parse_hierarchy_xml(LOGIN_XML)) == PageState.LOGIN_REQUIRED
+
+
+# ---------------------------------------------------------------------------
+# 3. 机器人全流程 Mock 端到端测试
+# ---------------------------------------------------------------------------
+
+
+class FakeU2Driver:
+    """模拟 uiautomator2 设备驱动，按点击步骤推进界面状态。"""
+
+    def __init__(self, xml_sequence: list[str]) -> None:
+        self.xml_sequence = list(xml_sequence)
+        self.clicks: list[tuple[int, int]] = []
+        self.app_stops: list[tuple[str, bool]] = []
+        self.swipes: list[str] = []
+        self._idx = 0
+
+    def app_current(self) -> dict[str, str]:
+        return {"package": "cn.damai"}
+
+    def app_start(self, package_name: str, stop: bool = False) -> None:
+        self.app_stops.append((package_name, stop))
+
+    def dump_hierarchy(self) -> str:
+        if self._idx < len(self.xml_sequence):
+            val = self.xml_sequence[self._idx]
+            self._idx += 1
+            return val
+        return self.xml_sequence[-1]
+
+    def click(self, x: int, y: int) -> None:
+        self.clicks.append((x, y))
+
+    def swipe_ext(self, direction: str, scale: float = 0.5) -> None:
+        self.swipes.append(direction)
+
+
+def test_bot_reaches_payment_and_stops_safely():
+    cfg = load_config()
+    cfg.humanize_tap = False
+    cfg.sound_alert = False
+    fake_driver = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,  # 前台检测
+            DETAIL_PAGE_XML,  # 点城市 深圳
+            DETAIL_PAGE_XML,  # 点立即购买
+            SKU_PAGE_XML,  # 识别 SKU 页并选日期
+            SKU_PAGE_XML,  # 切换场次后重采样选票价
+            SKU_PAGE_XML,  # 查找确定按钮
+            ORDER_CONFIRM_XML,  # 进入确认订单页并勾选Attendee1
+            ORDER_CONFIRM_XML,  # 查找提交订单按钮
+            PAYMENT_XML,  # 跳转进入收银台付款页
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.REACHED_PAYMENT
+    assert result.is_terminal_success is True
+    # 点击坐标包含：深圳(120,340)、立即购买(540,2170)、日期(270,440)、看台680元(190,830)、确定(540,2170)、Attendee1(190,640)、提交订单(810,2170)
+    assert (120, 340) in fake_driver.clicks
+    assert (270, 440) in fake_driver.clicks
+    assert (190, 830) in fake_driver.clicks
+    assert (190, 640) in fake_driver.clicks
+    assert (810, 2170) in fake_driver.clicks
+    # 不得点击付款按钮(540,2170 仅出现于立即购买和确定，最后一次点击必须是提交订单)
+    assert fake_driver.clicks[-1] == (810, 2170)
+    # 绝不强杀 App
+    assert all(stop is False for _, stop in fake_driver.app_stops)
+
+
+def test_bot_pauses_on_captcha_and_resumes_after_manual_action():
+    cfg = load_config()
+    pauses: list[str] = []
+    fake_driver = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+            ORDER_CONFIRM_XML,
+            CAPTCHA_XML,  # 提交后弹滑块
+            PAYMENT_XML,  # 人工通过后进入付款页
+        ]
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=fake_driver,
+        pause_handler=lambda reason: pauses.append(reason),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    result = bot.run()
+
+    assert result.status == RunStatus.REACHED_PAYMENT
+    assert len(pauses) == 1
+    assert "验证" in pauses[0]
+
+
+def test_bot_dry_run_stops_before_commit():
+    cfg = load_config()
+    cfg.dry_run = True
+    fake_driver = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.DRY_RUN_DONE
+    assert (810, 2170) not in fake_driver.clicks
+
+
+def test_bot_multi_user_clicks_plus_button():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1", "Attendee1"],
+        if_commit_order=False,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    fake_driver = FakeU2Driver(
+        [
+            SKU_PAGE_XML,  # 前台检测
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,  # 查找加号
+            SKU_PAGE_XML,  # 查找确定
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.STOPPED_BEFORE_COMMIT
+    # 加号中心坐标 (940, 1240)
+    assert (940, 1240) in fake_driver.clicks
+
+
+# ---------------------------------------------------------------------------
+# 4. 设备探测、Inspector 与 CLI 测试
+# ---------------------------------------------------------------------------
+
+
+def test_inspector_summarize_hierarchy():
+    summary = inspector.summarize_hierarchy(SKU_PAGE_XML)
+    assert summary["page_state"] == PageState.SKU_SELECT_PAGE.value
+    assert len(summary["date_items"]) == 2
+    assert len(summary["price_items"]) == 3
+    assert summary["price_items"][2]["text"] == "看台680元"
+
+
+def test_pick_device_serial_raises_clear_chinese_error_when_empty(monkeypatch):
+    monkeypatch.setattr(device, "list_devices", lambda: [])
+    with pytest.raises(RuntimeError, match="USB 调试"):
+        device.pick_device_serial()
+
+
+def test_connect_u2_translates_uiautomation_conflict_to_chinese(monkeypatch):
+    monkeypatch.setattr(device, "pick_device_serial", lambda serial=None: "DEV123")
+
+    class ConflictU2:
+        def dump_hierarchy(self):
+            raise RuntimeError("UiAutomationService already registered!")
+
+    monkeypatch.setattr(device.u2, "connect", lambda serial: ConflictU2())
+    with pytest.raises(RuntimeError, match="GKD"):
+        device.connect_u2("DEV123")
+
+
+def test_connect_u2_skips_driver_info_for_android17(monkeypatch):
+    monkeypatch.setattr(device, "pick_device_serial", lambda serial=None: "DEV123")
+
+    class Android17U2:
+        def __init__(self):
+            self.settings = {}
+
+        @property
+        def info(self):
+            raise RuntimeError("ApplicationSharedMemory not initialized")
+
+        def dump_hierarchy(self):
+            return "<hierarchy />"
+
+        def implicitly_wait(self, _timeout):
+            pass
+
+    monkeypatch.setattr(device.u2, "connect", lambda serial: Android17U2())
+    drv = device.connect_u2("DEV123")
+    assert drv is not None
+
+
+def test_cli_check_and_buy_dry_run_with_mocked_env(monkeypatch):
+    monkeypatch.setattr(inspector, "resolve_adb_path", lambda: "C:\\adb.exe")
+    monkeypatch.setattr(
+        inspector,
+        "list_devices",
+        lambda: [device.DeviceInfo(serial="TEST123", state="device", model="Pixel", android_version="14")],
+    )
+    monkeypatch.setattr(inspector, "is_package_installed", lambda serial, pkg: True)
+
+    exit_code = cli.main_check([])
+    assert exit_code == 0
+
+    fake_driver = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    monkeypatch.setattr("damai_appium.bot.connect_u2", lambda serial=None: fake_driver)
+    buy_code = cli.main_buy(["--dry-run"])
+    assert buy_code == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. 新版大麦真机隐藏文本 + 子树缺货标签 + tv_price 探测回归测试
+# ---------------------------------------------------------------------------
+
+
+def _make_real_style_sku_xml(tv_price_val: str = "0") -> str:
+    """构造贴近真机 current_page.xml 结构的选票页 XML。"""
+    return f"""
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·测试演唱会" resource-id="cn.damai:id/tv_title" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.widget.LinearLayout"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]">
+          <node index="0" text="预售" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView"
+                clickable="false" selected="false" checked="false" enabled="true" bounds="[622,828][734,884]" />
+        </node>
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,1141][972,1941]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1141][596,1341]">
+          <node index="0" text="缺货登记" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView"
+                clickable="false" selected="false" checked="false" enabled="true" bounds="[372,1196][554,1252]" />
+        </node>
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1341][598,1541]">
+          <node index="0" text="缺货登记" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView"
+                clickable="false" selected="false" checked="false" enabled="true" bounds="[374,1396][556,1452]" />
+        </node>
+        <node index="2" text="" resource-id="" class="android.widget.FrameLayout"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[598,1341][972,1541]" />
+        <node index="3" text="" resource-id="" class="android.widget.FrameLayout"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1541][500,1741]" />
+      </node>
+      <node index="3" text="{tv_price_val}" resource-id="cn.damai:id/tv_price" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,2438][138,2522]" />
+      <node index="4" text="" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+
+
+class ProbingFakeDriver(FakeU2Driver):
+    """根据用户点击不同票档坐标实时更新底部 tv_price 返回值的模拟驱动。"""
+
+    def __init__(self, click_price_map: dict[tuple[int, int], str]) -> None:
+        super().__init__([_make_real_style_sku_xml("0")])
+        self.click_price_map = click_price_map
+        self.current_price = "0"
+        self.confirmed = False
+
+    def dump_hierarchy(self) -> str:
+        if self.confirmed:
+            return ORDER_CONFIRM_XML
+        return _make_real_style_sku_xml(self.current_price)
+
+    def click(self, x: int, y: int) -> None:
+        super().click(x, y)
+        if (x, y) in self.click_price_map:
+            self.current_price = self.click_price_map[(x, y)]
+        elif (x, y) == (949, 2479):  # btn_buy_view 中心坐标
+            self.confirmed = True
+
+
+def test_real_style_xml_subtree_unavailable_and_hidden_date_fallback():
+    xml = _make_real_style_sku_xml("0")
+    nodes = parse_hierarchy_xml(xml)
+    price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+
+    assert len(price_items) == 4
+    # index=0, 1 子树含“缺货登记”，必须标为不可用；index=2, 3 可用
+    assert price_items[0].is_unavailable is True
+    assert price_items[1].is_unavailable is True
+    assert price_items[2].is_unavailable is False
+    assert price_items[3].is_unavailable is False
+
+    # 隐藏日期文本时，单场演出自动返回 index=0 唯一可用场次
+    date_node, reason = find_fallback_date_node(nodes, date_index=None)
+    assert date_node is not None
+    assert date_node.index == 0
+    assert "自动选中" in reason
+
+    # summarize_hierarchy 同步展示标题、底价与缺货状态
+    summary = inspector.summarize_hierarchy(_make_real_style_sku_xml("680"))
+    assert summary["show_title"] == "深圳·测试演唱会"
+    assert summary["selected_bottom_price"] == 680.0
+    assert summary["price_items"][0]["unavailable"] is True
+    assert summary["price_items"][2]["unavailable"] is False
+    assert extract_price_amount("看台680元") == 680.0
+
+
+def test_bot_auto_probes_tv_price_skipping_sold_out_items():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        price_index=None,
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    # index=2 中心(785, 1441) 为 880 元；index=3 中心(287, 1641) 为 680 元
+    drv = ProbingFakeDriver(
+        {
+            (785, 1441): "880",
+            (287, 1641): "680",
+        }
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None)
+    result = bot.run()
+
+    assert result.status == RunStatus.DRY_RUN_DONE
+    # 必须跳过 index=0 (335,1241) 与 index=1 (336,1441) 缺货登记节点
+    assert (335, 1241) not in drv.clicks
+    assert (336, 1441) not in drv.clicks
+    # 先试 index=2 再命中 index=3，最后点确定与Attendee1
+    assert (785, 1441) in drv.clicks
+    assert (287, 1641) in drv.clicks
+    assert (949, 2479) in drv.clicks
+
+
+def test_bot_returns_sold_out_when_no_available_item_matches_680():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        price_index=None,
+        users=["Attendee1"],
+        max_retries=1,
+    )
+    drv = ProbingFakeDriver(
+        {
+            (785, 1441): "880",
+            (287, 1641): "1080",
+        }
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None)
+    result = bot.run()
+
+    assert result.status == RunStatus.SOLD_OUT
+    assert "680" in result.message
+    # 未匹配到 680 时严禁点击“确定”
+    assert (949, 2479) not in drv.clicks
+
+
+def test_bot_aborts_when_explicit_price_index_mismatches_tv_price():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        price_index=2,
+        users=["Attendee1"],
+        max_retries=1,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = ProbingFakeDriver({(785, 1441): "880"})
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.FAILED
+    assert "防买错保护" in result.message
+    assert (949, 2479) not in drv.clicks
+
+
+def test_ensure_damai_foreground_trusts_hierarchy_over_broken_app_current():
+    class Android17BrokenAppCurrentDriver:
+        def __init__(self) -> None:
+            self.app_started = False
+
+        def dump_hierarchy(self) -> str:
+            return '<hierarchy><node package="cn.damai" text="深圳" /></hierarchy>'
+
+        def app_current(self) -> dict[str, str]:
+            return {"package": "com.mikrotik.android.tikapp"}
+
+        def app_start(self, package_name: str, stop: bool = False) -> None:
+            self.app_started = True
+
+    drv = Android17BrokenAppCurrentDriver()
+    device.ensure_damai_foreground(drv, "cn.damai")
+    assert drv.app_started is False
+
+
+def test_bot_handles_notice_dialog_before_order_confirm():
+    notice_dialog_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="购票须知" resource-id="" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,400][600,480]" />
+      <node index="1" text="我知道了" resource-id="" class="android.widget.Button"
+            clickable="true" selected="false" checked="false" enabled="true" bounds="[300,1400][700,1520]" />
+    </hierarchy>
+    """
+    cfg = load_config()
+    cfg.dry_run = True
+    cfg.humanize_tap = False
+    cfg.sound_alert = False
+    fake_driver = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            notice_dialog_xml,  # 点击确定后先弹购票须知
+            ORDER_CONFIRM_XML,  # 点“我知道了”后进入确认订单页
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.DRY_RUN_DONE
+    # 必须点击过“我知道了”(500, 1460)
+    assert (500, 1460) in fake_driver.clicks
+
+
+# ---------------------------------------------------------------------------
+# 6. 极速引擎：MTOP 毫秒校时、我的页防误判、拥堵突围、微偏移触控与记忆索引测试
+# ---------------------------------------------------------------------------
+
+
+def test_server_clock_min_rtt_filtering_and_wait_until():
+    now_wall = [1796055000.0]
+    now_mono = [100.0]
+
+    def fake_time() -> float:
+        return now_wall[0]
+
+    def fake_mono() -> float:
+        return now_mono[0]
+
+    def fake_sleep(sec: float) -> None:
+        now_wall[0] += sec
+        now_mono[0] += sec
+
+    # 模拟 1 次预热 + 6 次采样：其中 1 次毛刺(RTT=300ms)，其余 RTT=40ms，服务器快本地 +120ms
+    rtts_sec = [0.10, 0.30, 0.04, 0.04, 0.04, 0.06, 0.05]
+    idx = {"i": 0}
+
+    class FakeSession:
+        def get(self, url, timeout=2.5):
+            rtt = rtts_sec[idx["i"]]
+            idx["i"] += 1
+            now_wall[0] += rtt
+            now_mono[0] += rtt
+            # 取往返中点加 +120ms 偏移
+            mid_wall_ms = (now_wall[0] - rtt / 2.0) * 1000.0
+            server_t = int(round(mid_wall_ms + 120.0))
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"data": {"t": str(server_t)}},
+                headers={},
+            )
+
+    clock = ServerClock(session=FakeSession(), time_fn=fake_time, mono_fn=fake_mono, sleep_fn=fake_sleep)
+    res = clock.sync(samples=6, warmup=1)
+    assert res.source == "大麦 MTOP 官方时间接口"
+    assert abs(res.offset_ms - 120.0) <= 2.0
+    assert abs(res.min_rtt_ms - 40.0) <= 1.0
+
+    # 测试 wait_until 在提前 lead_time_ms=80 时触发
+    target_dt = datetime.fromtimestamp(clock.now_ms() / 1000.0 + 1.5)
+    overshoot = clock.wait_until(target_dt, lead_time_ms=80, resync_before_sec=100.0)
+    assert 0.0 <= overshoot <= 20.0
+
+
+def test_server_clock_fallback_to_secondary_source():
+    class FallbackSession:
+        def get(self, url, timeout=2.5):
+            if "mtop.damai.cn" in url:
+                raise ConnectionError("主源超时")
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"data": {"t": str(int(1796055000.0 * 1000))}},
+                headers={},
+            )
+
+    clock = ServerClock(
+        session=FallbackSession(),
+        time_fn=lambda: 1796055000.0,
+        mono_fn=lambda: 10.0,
+        sleep_fn=lambda _: None,
+    )
+    res = clock.sync(samples=3, warmup=0)
+    assert "备用" in res.source
+
+
+def test_detect_mine_page_not_confused_with_order_confirm():
+    mine_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="观演人/地址" resource-id="cn.damai:id/tv_mine_dynamic_title"
+            class="android.widget.TextView" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[70,1685][297,1734]" />
+      <node index="1" text="" resource-id="cn.damai:id/id_pioneer_home_tab_container"
+            class="android.widget.FrameLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[0,2388][1216,2584]" />
+    </hierarchy>
+    """
+    state = detect_page_state(parse_hierarchy_xml(mine_xml))
+    assert state == PageState.HOME_OR_MINE_PAGE
+
+
+def test_bot_congestion_breakout_reaches_payment():
+    congestion_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="当前排队人数过多，前方拥堵请稍后再试" resource-id=""
+            class="android.widget.TextView" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[100,900][900,1020]" />
+      <node index="1" text="再试一次" resource-id=""
+            class="android.widget.Button" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[300,1300][700,1420]" />
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        if_commit_order=True,
+        humanize_tap=False,
+        sound_alert=False,
+        congestion_retry_seconds=10.0,
+    )
+    fake_driver = FakeU2Driver(
+        [
+            ORDER_CONFIRM_XML,  # 前台检测
+            ORDER_CONFIRM_XML,  # _step_select_city_and_open_sku 跳过
+            ORDER_CONFIRM_XML,  # _step_select_date_and_price 跳过
+            ORDER_CONFIRM_XML,  # _step_select_users_and_commit 进入并勾选Attendee1
+            ORDER_CONFIRM_XML,  # 查找提交订单按钮并第 1 次点击提交
+            congestion_xml,     # 第 1 次提交后遭遇拥堵弹窗
+            ORDER_CONFIRM_XML,  # 点击“再试一次”后回到确认订单页 -> 立刻重击提交
+            PAYMENT_XML,        # 成功突围进入收银台！
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.REACHED_PAYMENT
+    assert result.metrics.get("congestion_hits", 0) >= 1
+    assert (500, 1360) in fake_driver.clicks  # 点击了“再试一次”
+    assert fake_driver.clicks.count((810, 2170)) == 2  # 初次提交 + 突围重击提交
+
+
+def test_humanize_tap_stays_within_bounds():
+    cfg = load_config()
+    cfg.dry_run = True
+    cfg.humanize_tap = True
+    cfg.sound_alert = False
+    fake_driver = FakeU2Driver(
+        [
+            ORDER_CONFIRM_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.DRY_RUN_DONE
+    assert len(fake_driver.clicks) == 1
+    x, y = fake_driver.clicks[0]
+    # Attendee1控件 bounds 为 [80,600][300,680]
+    assert 80 < x < 300
+    assert 600 < y < 680
+
+
+def test_bot_remembers_resolved_price_index_across_retries():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        price_index=None,
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+        max_retries=2,
+    )
+    drv = ProbingFakeDriver(
+        {
+            (785, 1441): "880",
+            (287, 1641): "680",
+        }
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res1 = bot.run()
+    assert res1.status == RunStatus.DRY_RUN_DONE
+    assert res1.metrics["resolved_price_index"] == 3
+
+    # 第 2 次在同一对象上执行时应直接命中记忆索引 3，不再去试 index=2 (785, 1441)
+    drv.clicks.clear()
+    drv.confirmed = False
+    drv.current_price = "0"
+    res2 = bot.run()
+    assert res2.status == RunStatus.DRY_RUN_DONE
+    assert (785, 1441) not in drv.clicks
+    assert (287, 1641) in drv.clicks
+
+
+def test_cli_main_clock(monkeypatch):
+    class FakeClock:
+        def sync(self, samples=6, warmup=1):
+            from damai_appium.clock import ClockSyncResult
+
+            return ClockSyncResult(
+                source="大麦 MTOP 官方时间接口",
+                offset_ms=35.5,
+                min_rtt_ms=42.0,
+                avg_rtt_ms=48.0,
+                uncertainty_ms=21.0,
+                samples_count=samples,
+                recommended_lead_ms=76,
+                synced_at_mono=1.0,
+                server_ms_at_anchor=1796055000000.0,
+            )
+
+    monkeypatch.setattr(cli, "ServerClock", FakeClock)
+    assert cli.main_clock(["--samples", "4"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. 在线选座接管、回流票监控与 Ctrl+C 优雅退出测试
+# ---------------------------------------------------------------------------
+
+
+def test_detect_seat_select_page_and_handoff():
+    # 详情页的“选座购买”按钮不得误判为选座页面
+    detail_seat_btn_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="选座购买" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+            class="android.widget.FrameLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2100][980,2240]" />
+    </hierarchy>
+    """
+    assert detect_page_state(parse_hierarchy_xml(detail_seat_btn_xml)) == PageState.DETAIL_PAGE
+
+    seat_map_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="请先选座（舞台方向在上方）" resource-id="cn.damai:id/seat_view"
+            class="android.view.View" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[0,200][1200,1800]" />
+      <node index="1" text="确认选座" resource-id="" class="android.widget.Button"
+            clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[600,2100][1020,2240]" />
+    </hierarchy>
+    """
+    assert detect_page_state(parse_hierarchy_xml(seat_map_xml)) == PageState.SEAT_SELECT_PAGE
+
+    handoff_reasons: list[str] = []
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    fake_driver = FakeU2Driver(
+        [
+            detail_seat_btn_xml,  # 前台检测
+            detail_seat_btn_xml,  # 点“选座购买”
+            seat_map_xml,         # 进入选座界面 -> 触发人工选座报警接管
+            ORDER_CONFIRM_XML,    # 用户选座确认后自动接管进入确认订单页
+            ORDER_CONFIRM_XML,    # _step_select_date_and_price 跳过
+            ORDER_CONFIRM_XML,    # _step_select_users_and_commit 进入并勾选Attendee1
+            ORDER_CONFIRM_XML,    # 查找提交订单
+            PAYMENT_XML,          # 进入付款收银台
+        ]
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=fake_driver,
+        pause_handler=lambda reason: handoff_reasons.append(reason),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    result = bot.run()
+
+    assert result.status == RunStatus.REACHED_PAYMENT
+    assert result.metrics.get("seat_manual_handoff") is True
+    assert len(handoff_reasons) == 1
+    assert "选座" in handoff_reasons[0]
+
+
+def test_watch_mode_refreshes_until_ticket_restocks():
+    sold_out_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/title_back_btn" class="android.widget.TextView"
+            clickable="true" selected="false" checked="false" enabled="true" bounds="[74,135][158,289]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.widget.LinearLayout"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]">
+        <node index="0" text="2026-12-31 周四" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,773][776,941]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,1141][972,1941]">
+        <node index="0" text="看台680元 缺货登记" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1141][596,1341]" />
+      </node>
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        watch_mode=True,
+        watch_interval_sec=1.0,
+        watch_max_minutes=10.0,
+        humanize_tap=False,
+        sound_alert=False,
+        step_timeout=0.5,
+    )
+    fake_driver = FakeU2Driver(
+        [
+            # 第 1 轮：详情页 -> 选票页（缺货登记）-> 点返回按钮
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            sold_out_sku_xml,
+            # 第 2 轮：详情页 -> 选票页（仍然缺货登记）-> 点返回按钮
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            sold_out_sku_xml,
+            # 第 3 轮：回流放票！命中看台680元 -> 确认订单 -> 勾选Attendee1 -> 付款页
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            DETAIL_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+            ORDER_CONFIRM_XML,
+            PAYMENT_XML,
+        ]
+    )
+    now = [1000.0]
+    bot = DamaiU2Bot(
+        cfg,
+        driver=fake_driver,
+        sleep_fn=lambda sec: now.__setitem__(0, now[0] + sec),
+        time_fn=lambda: now[0],
+        debug_dump_path=None,
+    )
+    result = bot.run()
+
+    assert result.status == RunStatus.REACHED_PAYMENT
+    assert result.metrics["watch_rounds"] == 3
+    # 必须点击过返回按钮 title_back_btn (116, 212) 退回详情页刷新库存
+    assert (116, 212) in fake_driver.clicks
+
+
+def test_watch_mode_exits_cleanly_on_max_minutes_timeout():
+    sold_out_all_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,1141][972,1941]">
+        <node index="0" text="看台680元 缺货登记" resource-id="cn.damai:id/item_text" class="android.widget.TextView"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1141][596,1341]" />
+      </node>
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="",
+        date="",
+        price="看台680元",
+        users=["Attendee1"],
+        watch_mode=True,
+        watch_interval_sec=0.5,
+        watch_max_minutes=0.01,  # 0.6s 超时
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    now = [100.0]
+
+    def adv_sleep(sec: float) -> None:
+        now[0] += max(sec, 0.4)
+
+    fake_driver = FakeU2Driver([sold_out_all_xml])
+    bot = DamaiU2Bot(
+        cfg,
+        driver=fake_driver,
+        sleep_fn=adv_sleep,
+        time_fn=lambda: now[0],
+        debug_dump_path=None,
+    )
+    result = bot.run()
+
+    assert result.status == RunStatus.SOLD_OUT
+    assert "最长监控时长" in result.message
+
+
+def test_cli_watch_flags_and_keyboard_interrupt(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeBot:
+        def __init__(self, cfg):
+            captured["cfg"] = cfg
+
+        def run(self):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", FakeBot)
+    code = cli.main_buy(["--watch", "--watch-interval", "1.5", "--watch-minutes", "12"])
+    assert code == 130
+    cfg = captured["cfg"]
+    assert isinstance(cfg, TicketConfig)
+    assert cfg.watch_mode is True
+    assert cfg.watch_interval_sec == 1.5
+    assert cfg.watch_max_minutes == 12.0
+
+
+def test_detect_pending_payment_order_detail_as_payment_page():
+    pending_pay_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="订单详情" resource-id="" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,120][400,200]" />
+      <node index="1" text="待付款 ¥680.0&#10;请尽快完成支付，还剩14分41秒" resource-id="" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,240][900,360]" />
+      <node index="2" text="电子票" resource-id="" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,700][300,760]" />
+      <node index="3" text="身份证" resource-id="" class="android.widget.TextView"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[100,1200][300,1260]" />
+      <node index="4" text="立即付款" resource-id="" class="android.widget.Button"
+            clickable="true" selected="false" checked="false" enabled="true" bounds="[600,2100][1020,2240]" />
+    </hierarchy>
+    """
+    assert detect_page_state(parse_hierarchy_xml(pending_pay_xml)) == PageState.PAYMENT_PAGE

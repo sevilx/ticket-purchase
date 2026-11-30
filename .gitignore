@@ -179,3 +179,7 @@ credentials.json
 # Lock files (except poetry.lock)
 *.lock
 !poetry.lock
+
+# 真机界面抓取调试文件
+current_page.xml
+last_failed_page.xml

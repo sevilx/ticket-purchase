@@ -1,13 +1,84 @@
 {
-  "server_url": "http://127.0.0.1:4723",
-  "keyword": "周深",
-  "users": [
-    "王胜",
-    "潘鸿运"
-  ],
+  // 目标 Android 设备序列号（通过 `uv run damai-check` 查看）；留空 null 表示自动使用唯一在线的真机
+  "device_serial": null,
+
+  // 大麦 App 包名（默认 cn.damai）
+  "package_name": "cn.damai",
+
+  // 演出或艺人搜索关键词；推荐先手动打开手机大麦 App 进入目标演出详情页，留空即可
+  // 若希望脚本从首页自动搜索进入，请填写演出名并将 auto_navigate_from_home 设为 true
+  "keyword": "",
+
+  // 目标城市（示例：深圳）
   "city": "深圳",
-  "date": "12.06",
-  "price": "内场1199元",
-  "price_index": 5,
-  "if_commit_order": true
+
+  // 目标日期/场次（支持 2026-12-31 / 2026.12.31 / 12月31日 等自动多种格式匹配）
+  "date": "2026-12-31",
+
+  // 场次索引兜底（从 0 开始）：当新版大麦隐藏了场次日期文字时生效；
+  // 单场演出保持 null 会自动选中唯一可用场次，多场演出可用 `uv run damai-inspect` 查看场次顺序后填入
+  "date_index": null,
+
+  // 目标票价档位（程序会精准匹配区域+数字边界；若大麦隐藏文字，自动跳过缺货档并用底部实时单价核验）
+  "price": "看台680元",
+
+  // 票价索引兜底（从 0 开始）：设为 null 时自动探测；若已明确序号可填入并仍受底部单价核验保护
+  "price_index": null,
+
+  // 观演人姓名列表（须与大麦账号内已实名绑定的观演人一致，公开仓库使用示例占位符）
+  "users": [
+    "Attendee1"
+  ],
+
+  // 购买张数；设为 null 时自动等于观演人数量（当前为 1 张）
+  "ticket_count": null,
+
+  // true：点击提交订单并在进入付款收银台后立即停手，由你本人付款
+  // false：停在“确认订单”页面不点提交，方便提前模拟演练
+  "if_commit_order": true,
+
+  // 是否从首页自动搜索跳转（建议保持 false，提前手动进入目标演出详情页更稳更快）
+  "auto_navigate_from_home": false,
+
+  // 定时开抢时间（格式 "YYYY-MM-DD HH:MM:SS"，如 "2026-12-01 12:00:00"）；null 表示立即运行
+  "start_time": null,
+
+  // 是否在定时开抢前自动与大麦官方 MTOP 服务器毫秒校时
+  "sync_server_time": true,
+
+  // 定时开抢提前量（毫秒），抵消 USB 传输与按钮渲染延迟（默认 80ms，可通过 `uv run damai-clock` 查看建议值）
+  "lead_time_ms": 80,
+
+  // 极速引擎模式：开启压缩 XML 抓树、事件驱动短轮询与热坐标预锁定
+  "turbo_mode": true,
+
+  // 遭遇“前方拥堵/人数过多”弹窗时的持续突围重试窗口（秒）
+  "congestion_retry_seconds": 20.0,
+
+  // 拟人化安全微偏移触控（在按钮热区内施加 ±5px 自然偏移）
+  "humanize_tap": true,
+
+  // 到达付款收银台、弹出滑块或进入选座界面时播放系统提示音
+  "sound_alert": true,
+
+  // 是否开启余票/回流票持续监控模式（也可用 `uv run damai-buy --watch` 开启）
+  "watch_mode": false,
+
+  // 回流刷新基础间隔（秒，自动叠加 0.75~1.25 倍随机防风控抖动）
+  "watch_interval_sec": 2.0,
+
+  // 回流监控最长持续分钟数（设为 0 表示无限监控，直到抢到或按 Ctrl+C 退出）
+  "watch_max_minutes": 30.0,
+
+  // 轮询抢票按钮间隔（毫秒）
+  "poll_interval_ms": 120,
+
+  // 单步界面等待超时（秒）
+  "step_timeout": 3.0,
+
+  // 失败最大重试次数（到达提交前/付款页后会立即停止，不会重复下单）
+  "max_retries": 3,
+
+  // 演练模式：true 时选完场次/票价/观演人后不点“提交订单”，也可运行 `uv run damai-buy --dry-run`
+  "dry_run": false
 }
