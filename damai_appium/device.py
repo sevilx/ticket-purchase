@@ -112,6 +112,15 @@ def pick_device_serial(preferred_serial: str | None = None) -> str:
         )
 
     if len(online) > 1:
+        # 优先选择唯一 USB 有线直连设备（排除无线 mDNS 或 IP:port 调试节点），免去每次手动指定 --serial
+        usb_online = [
+            d for d in online
+            if "._adb-tls-connect." not in d.serial and ":" not in d.serial
+        ]
+        if len(usb_online) == 1:
+            print(f"🔌 检测到有线与无线调试共存，自动优先使用 USB 设备：{usb_online[0].serial}", flush=True)
+            return usb_online[0].serial
+
         names = ", ".join(f"{d.serial}({d.model or '未知机型'})" for d in online)
         raise RuntimeError(
             f"检测到多台在线设备：{names}。\n"

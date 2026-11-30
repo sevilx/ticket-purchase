@@ -107,6 +107,7 @@ class DamaiU2Bot:
         self._last_xml: str = ""
         self._prelocked_buy_node: UiNode | None = None
         self._resolved_price_index: int | None = None
+        self._start_time_triggered: bool = False
 
     def _record_step(self, steps: list[str], message: str) -> None:
         """记录执行步骤并实时打印到控制台。"""
@@ -321,11 +322,15 @@ class DamaiU2Bot:
             self._prelocked_buy_node = None
 
     def wait_until_start_time(self, steps: list[str] | None = None, metrics: dict[str, Any] | None = None) -> None:
-        """若配置了 start_time，结合大麦服务器校时与单调时钟自旋准点释放。"""
-        if not self.config.start_time:
+        """若配置了 start_time 且尚未到达/触发，结合大麦服务器校时与单调时钟自旋准点释放。"""
+        if not self.config.start_time or self._start_time_triggered:
             return
         step_list = steps if steps is not None else []
         target_dt = datetime.strptime(self.config.start_time, "%Y-%m-%d %H:%M:%S")
+        local_trigger_ts = target_dt.timestamp() - (self.config.lead_time_ms / 1000.0)
+        if local_trigger_ts <= self._time():
+            self._start_time_triggered = True
+            return
 
         if self.config.turbo_mode:
             self._prelock_hot_buy_button(step_list)
@@ -350,14 +355,15 @@ class DamaiU2Bot:
                 lead_time_ms=self.config.lead_time_ms,
                 on_tick=lambda rem: print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True),
             )
+            self._start_time_triggered = True
             print(f"⚡ 准点触发（已提前 {self.config.lead_time_ms}ms 抢跑）！", flush=True)
             return
 
         # 未开启服务器对时时的本地高精度等待
-        target_ts = target_dt.timestamp() - (self.config.lead_time_ms / 1000.0)
         while True:
-            remaining = target_ts - self._time()
+            remaining = local_trigger_ts - self._time()
             if remaining <= 0:
+                self._start_time_triggered = True
                 print("⏰ 已到达开抢时间，立即执行！", flush=True)
                 return
             if remaining > 5.0:
@@ -403,6 +409,23 @@ class DamaiU2Bot:
                 self._sleep(0.6)
                 self._record_step(steps, f"从首页搜索进入：{self.config.keyword}")
 
+    def _find_city_tab_node(self, nodes: list[UiNode], city: str) -> UiNode | None:
+        """精准查找城市切换选项卡，严防误点包含城市名的演出标题或场馆地址。"""
+        for n in nodes:
+            if not n.enabled or n.bounds is None:
+                continue
+            if n.resource_id == "cn.damai:id/tv_tour_city" and city in n.combined_text:
+                return n
+        for n in nodes:
+            if not n.enabled or n.bounds is None or not n.clickable:
+                continue
+            if n.resource_id in ("cn.damai:id/tv_title", "cn.damai:id/tv_desc"):
+                continue
+            txt = n.combined_text.strip()
+            if txt and len(txt) <= 10 and city in txt:
+                return n
+        return None
+
     def _step_select_city_and_open_sku(
         self,
         steps: list[str],
@@ -416,9 +439,15 @@ class DamaiU2Bot:
             self._click_node(self._prelocked_buy_node)
             self._record_step(steps, f"零点瞬击预锁定热区：{self._prelocked_buy_node.center}")
             self._prelocked_buy_node = None
-            self._sleep(0.08 if self.config.turbo_mode else 0.3)
+            for _ in range(5):
+                self._sleep(0.05)
+                quick_nodes = self._dump_nodes()
+                if detect_page_state(quick_nodes) in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
+                    metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    return None
 
-        deadline = self._time() + max(self.config.step_timeout * 5, 10.0)
+        wait_span = min(self.config.step_timeout, 2.0) if self.config.watch_mode else max(self.config.step_timeout * 5, 10.0)
+        deadline = self._time() + wait_span
         city_done = not bool(self.config.city)
         poll_sec = min(self.config.poll_interval_ms / 1000.0, 0.04) if self.config.turbo_mode else (self.config.poll_interval_ms / 1000.0)
 
@@ -443,13 +472,9 @@ class DamaiU2Bot:
                 metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
                 return None
 
-            # 尝试点击目标城市（若未点击过且页面中存在对应城市节点）
+            # 尝试点击目标城市选项卡（不误点标题/场馆）
             if not city_done:
-                city_node = self._find_first_node(
-                    nodes,
-                    texts=(self.config.city,),
-                    text_contains=(self.config.city,),
-                )
+                city_node = self._find_city_tab_node(nodes, self.config.city)
                 if city_node is not None:
                     if not city_node.selected:
                         self._click_node(city_node)
@@ -466,9 +491,16 @@ class DamaiU2Bot:
                 resource_ids=("cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",),
                 text_contains=("立即购买", "立即预订", "选座购买"),
             )
-            if buy_node is not None and not buy_node.is_unavailable:
+            if buy_node is not None:
                 txt = buy_node.combined_text
-                if "即将开抢" not in txt and "预约" not in txt and "缺货" not in txt:
+                if (buy_node.is_unavailable or "缺货" in txt) and self.config.watch_mode:
+                    return RunResult(
+                        status=RunStatus.SOLD_OUT,
+                        message="详情页显示当前缺货/暂不可购，进入下一轮回流监控刷新。",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+                if not buy_node.is_unavailable and "即将开抢" not in txt and "预约" not in txt and "缺货" not in txt:
                     self._click_node(buy_node)
                     self._record_step(steps, f"点击购票按钮：{txt or buy_node.resource_id}")
                     metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
@@ -550,7 +582,9 @@ class DamaiU2Bot:
                     steps=steps,
                     metrics=metrics,
                 )
-            if not date_node.selected:
+            has_price_items = bool(get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID))
+            skip_redundant_tap = bool(fallback_reason and self.config.date_index is None and has_price_items)
+            if not date_node.selected and not skip_redundant_tap:
                 self._click_node(date_node)
                 if self.config.turbo_mode:
                     # 事件驱动短等票档容器就绪

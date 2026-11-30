@@ -82,6 +82,12 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="启动大麦 App 手机端极速选票（付款需由本人手工操作）")
     parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
     parser.add_argument("--serial", help="覆盖配置中的 device_serial", default=None)
+    parser.add_argument("--city", help="覆盖目标城市（如 深圳）", default=None)
+    parser.add_argument("--date", help="覆盖目标日期/场次（如 2026-12-31）", default=None)
+    parser.add_argument("--date-index", type=int, help="覆盖隐藏日期时的场次索引（从 0 开始）", default=None)
+    parser.add_argument("--price", help="覆盖目标票档（如 看台680元）", default=None)
+    parser.add_argument("--price-index", type=int, help="覆盖票档索引兜底（从 0 开始）", default=None)
+    parser.add_argument("--users", help="覆盖观演人姓名列表（逗号分隔，如 Attendee1,Attendee2）", default=None)
     parser.add_argument("--dry-run", action="store_true", help="仅演练到选完观演人，不点击提交订单")
     parser.add_argument("--start-time", help="覆盖开抢时间，格式 'YYYY-MM-DD HH:MM:SS'", default=None)
     parser.add_argument("--lead-ms", type=int, help="覆盖定时开抢提前量（毫秒）", default=None)
@@ -96,6 +102,19 @@ def main_buy(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         if args.serial:
             cfg.device_serial = args.serial
+        if args.city is not None:
+            cfg.city = args.city.strip()
+        if args.date is not None:
+            cfg.date = args.date.strip()
+        if args.date_index is not None:
+            cfg.date_index = args.date_index
+        if args.price is not None:
+            cfg.price = args.price.strip()
+        if args.price_index is not None:
+            cfg.price_index = args.price_index
+        if args.users is not None:
+            parsed_users = [u.strip() for u in args.users.replace("，", ",").split(",") if u.strip()]
+            cfg.users = parsed_users
         if args.dry_run:
             cfg.dry_run = True
         if args.start_time is not None:

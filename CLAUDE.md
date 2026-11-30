@@ -1,15 +1,19 @@
 # CLAUDE.md
 
-This file contains project-specific context and instructions for Claude.
+See `AGENTS.md` for full AI agent workflows, safety boundaries, and ready-to-use prompts.
 
 ## Project Overview
-Python project for ticket purchasing automation on Damai.com
+Mobile-only Damai (`cn.damai`) Android real-device ticket assistant powered by pure-Python `uiautomator2`, `adbutils`, and `uv`.
 
-## Testing Commands
-- Run tests: `poetry run test` or `poetry run tests`
-- Run with coverage: `poetry run pytest --cov`
+## Core Commands
+- Sync environment: `uv sync`
+- Run test suite with coverage (`>= 80%`): `uv run pytest`
+- Check device, config & clock: `uv run damai-check`
+- Measure MTOP server clock offset: `uv run damai-clock`
+- Inspect live phone hierarchy: `uv run damai-inspect`
+- Run purchase engine: `uv run damai-buy --dry-run`
 
-## Development Guidelines
-- Use Poetry for dependency management
-- Follow pytest conventions for test organization
-- Maintain 80% test coverage threshold
+## Guidelines
+- Use `uv` for all dependency management and script execution.
+- Keep all documentation and commit messages in English unless explicitly requested otherwise.
+- Never bypass CAPTCHAs, never automate payment, and sanitize `damai_appium/config.jsonc` before pushing.

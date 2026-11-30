@@ -1,7 +1,8 @@
 # -*- coding: UTF-8 -*-
 """
-__Author__ = "WECENG"
-__Version__ = "1.0.0"
-__Description__ = "大麦app抢票自动化"
-__Created__ = 2023/10/26 10:20
+大麦 App 手机端极速辅助购票引擎（uiautomator2 Turbo Engine）。
 """
+
+__version__ = "0.3.0"
+
+__all__ = ["__version__"]

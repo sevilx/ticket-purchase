@@ -1084,3 +1084,352 @@ def test_detect_pending_payment_order_detail_as_payment_page():
     </hierarchy>
     """
     assert detect_page_state(parse_hierarchy_xml(pending_pay_xml)) == PageState.PAYMENT_PAGE
+
+
+# ---------------------------------------------------------------------------
+# 8. USB 自动消歧、过期定时跳过、城市标题防误点与 CLI 全参数覆盖测试
+# ---------------------------------------------------------------------------
+
+
+def test_pick_device_serial_prefers_single_usb_over_wireless(monkeypatch):
+    monkeypatch.setattr(
+        device,
+        "list_devices",
+        lambda: [
+            device.DeviceInfo(serial="3B162R00ER500000", state="device", model="PLZ110", android_version="17"),
+            device.DeviceInfo(
+                serial="adb-3B162R00ER500000-QwvKn9._adb-tls-connect._tcp",
+                state="device",
+                model="PLZ110",
+                android_version="17",
+            ),
+        ],
+    )
+    assert device.pick_device_serial(None) == "3B162R00ER500000"
+
+
+def test_city_selection_ignores_show_title_and_venue_desc():
+    title_only_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·测试演唱会" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[74,335][1181,481]" />
+      <node index="1" text="深圳市 | 深圳市体育中心" resource-id="cn.damai:id/tv_desc"
+            class="android.widget.TextView" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[74,502][650,551]" />
+      <node index="2" text="立即购买" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+            class="android.widget.FrameLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2100][980,2240]" />
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    fake_driver = FakeU2Driver(
+        [
+            title_only_xml,
+            title_only_xml,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=fake_driver, sleep_fn=lambda _: None, debug_dump_path=None)
+    result = bot.run()
+
+    assert result.status == RunStatus.DRY_RUN_DONE
+    # 严禁误点演出标题(627, 408)或场馆地址(362, 526)
+    assert (627, 408) not in fake_driver.clicks
+    assert (362, 526) not in fake_driver.clicks
+
+
+def test_wait_until_start_time_skips_past_timestamp_without_resync():
+    sync_calls = {"n": 0}
+
+    class SpyClock:
+        def sync(self, **_kwargs):
+            sync_calls["n"] += 1
+            raise AssertionError("过期 start_time 不应触发 HTTP 对时")
+
+        def wait_until(self, *_args, **_kwargs):
+            raise AssertionError("过期 start_time 不应进入等待")
+
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        start_time="2020-01-01 00:00:00",
+        sync_server_time=True,
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=FakeU2Driver([ORDER_CONFIRM_XML]),
+        clock=SpyClock(),
+        time_fn=lambda: 1704067200.0,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    bot.wait_until_start_time()
+    assert sync_calls["n"] == 0
+    assert bot._start_time_triggered is True
+
+
+def test_cli_override_buy_target_flags(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeBot:
+        def __init__(self, cfg):
+            captured["cfg"] = cfg
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", FakeBot)
+    code = cli.main_buy(
+        [
+            "--city",
+            "广州",
+            "--date",
+            "2027-01-01",
+            "--date-index",
+            "1",
+            "--price",
+            "内场1280元",
+            "--price-index",
+            "4",
+            "--users",
+            "Alice, Bob",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    cfg = captured["cfg"]
+    assert isinstance(cfg, TicketConfig)
+    assert cfg.city == "广州"
+    assert cfg.date == "2027-01-01"
+    assert cfg.date_index == 1
+    assert cfg.price == "内场1280元"
+    assert cfg.price_index == 4
+    assert cfg.users == ["Alice", "Bob"]
+    assert cfg.dry_run is True
+
+
+def test_inspector_run_inspect_and_device_list_mocked(monkeypatch, tmp_path):
+    xml_out = tmp_path / "inspect.xml"
+    monkeypatch.setattr(inspector, "connect_u2", lambda serial=None: FakeU2Driver([SKU_PAGE_XML]))
+    assert inspector.run_inspect(serial="DEV1", output_xml=xml_out) == 0
+    assert xml_out.exists()
+    assert "cn.damai:id/project_detail_perform_price_flowlayout" in xml_out.read_text(encoding="utf-8")
+
+    # 覆盖 device.list_devices 与 is_package_installed
+    class FakeDev:
+        prop = SimpleNamespace(model="PLZ110", get=lambda _k: "17")
+
+        def shell(self, _cmd):
+            return "package:cn.damai"
+
+    class FakeClient:
+        def list(self):
+            return [SimpleNamespace(serial="USB001", state="device")]
+
+        def device(self, serial):
+            return FakeDev()
+
+    monkeypatch.setattr(device.adbutils, "AdbClient", lambda host, port: FakeClient())
+    devs = device.list_devices()
+    assert len(devs) == 1
+    assert devs[0].model == "PLZ110"
+    assert device.is_package_installed("USB001", "cn.damai") is True
+
+
+def test_device_adb_resolution_and_serial_error_branches(monkeypatch):
+    monkeypatch.setattr(device.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(device.adbutils, "adb_path", lambda: "C:\\bundled\\adb.exe")
+    assert device.resolve_adb_path() == "C:\\bundled\\adb.exe"
+
+    monkeypatch.setattr(
+        device,
+        "list_devices",
+        lambda: [
+            device.DeviceInfo(serial="USB1", state="offline"),
+            device.DeviceInfo(serial="USB2", state="unauthorized"),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="未就绪"):
+        device.pick_device_serial("USB1")
+    with pytest.raises(RuntimeError, match="未找到指定设备"):
+        device.pick_device_serial("NOPE")
+    with pytest.raises(RuntimeError, match="均未授权"):
+        device.pick_device_serial(None)
+
+    monkeypatch.setattr(
+        device,
+        "list_devices",
+        lambda: [
+            device.DeviceInfo(serial="USB1", state="device", model="A"),
+            device.DeviceInfo(serial="USB2", state="device", model="B"),
+        ],
+    )
+    assert device.pick_device_serial("USB2") == "USB2"
+    with pytest.raises(RuntimeError, match="多台在线设备"):
+        device.pick_device_serial(None)
+
+
+def test_bot_scheduled_prelock_and_home_navigation():
+    home_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="搜索" resource-id="cn.damai:id/homepage_header_search_btn"
+            class="android.widget.TextView" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,120][500,200]" />
+    </hierarchy>
+    """
+    suggest_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="周深" resource-id="cn.damai:id/ll_search_item"
+            class="android.widget.LinearLayout" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[50,300][900,450]" />
+    </hierarchy>
+    """
+
+    class ScheduledDriver(FakeU2Driver):
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.sent_keys = []
+
+        def send_keys(self, text, clear=False):
+            self.sent_keys.append((text, clear))
+
+    now = [datetime(2026, 12, 1, 11, 59, 58).timestamp()]
+
+    class SpyClock:
+        def sync(self, **_kwargs):
+            from damai_appium.clock import ClockSyncResult
+
+            return ClockSyncResult(
+                source="大麦 MTOP 官方时间接口",
+                offset_ms=10.0,
+                min_rtt_ms=40.0,
+                avg_rtt_ms=45.0,
+                uncertainty_ms=20.0,
+                samples_count=6,
+                recommended_lead_ms=75,
+                synced_at_mono=0.0,
+                server_ms_at_anchor=now[0] * 1000.0,
+            )
+
+        def wait_until(self, _dt, lead_time_ms=80, on_tick=None):
+            if on_tick:
+                on_tick(1.5)
+            now[0] += 2.0
+            return 0.5
+
+    cfg = TicketConfig(
+        keyword="周深",
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        auto_navigate_from_home=True,
+        start_time="2026-12-01 12:00:00",
+        sync_server_time=True,
+        if_commit_order=False,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = ScheduledDriver(
+        [
+            DETAIL_PAGE_XML,  # 前台检测
+            DETAIL_PAGE_XML,  # _prelock_hot_buy_button 锁定按钮坐标
+            home_xml,         # _maybe_navigate_from_home 首页搜索
+            suggest_xml,      # 点击搜索结果进入详情
+            SKU_PAGE_XML,     # 零点瞬击后短轮询直接切入 SKU 页
+            SKU_PAGE_XML,     # _step_select_date_and_price
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            ORDER_CONFIRM_XML,
+        ]
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        clock=SpyClock(),
+        time_fn=lambda: now[0],
+        sleep_fn=lambda sec: now.__setitem__(0, now[0] + sec),
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.STOPPED_BEFORE_COMMIT
+    assert ("周深", True) in drv.sent_keys
+    assert res.metrics.get("clock_offset_ms") == 10.0
+
+
+def test_alerts_and_cli_error_branches(monkeypatch):
+    import sys
+    from damai_appium import alert
+
+    beeps = []
+    monkeypatch.setitem(sys.modules, "winsound", SimpleNamespace(Beep=lambda f, d: beeps.append((f, d))))
+    monkeypatch.setattr(alert.platform, "system", lambda: "Windows")
+    alert.play_payment_alert(True)
+    alert.play_captcha_alert(True)
+    alert.play_seat_alert(True)
+    alert.play_payment_alert(False)
+
+    monkeypatch.setattr(cli, "run_env_check", lambda config_path=None: 0)
+    assert cli.main_check([]) == 0
+    monkeypatch.setattr(cli, "run_inspect", lambda serial=None, output_xml=None: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert cli.main_inspect([]) == 1
+    monkeypatch.setattr(cli, "DamaiU2Bot", lambda _cfg: SimpleNamespace(run=lambda: SimpleNamespace(is_terminal_success=True)))
+    assert cli.main_buy(["--start-time", "2026-12-01 12:00:00", "--lead-ms", "80", "--no-sync", "--no-sound"]) == 0
+    assert cli.main_buy(["--config", "not_exists_cfg.jsonc"]) == 1
+
+
+def test_clock_http_date_fallback_and_bot_login_pause():
+    class DateHeaderSession:
+        def get(self, url, timeout=2.5):
+            if "www.damai.cn" not in url:
+                raise ConnectionError("mtop down")
+            return SimpleNamespace(
+                status_code=200,
+                headers={"Date": "Mon, 30 Nov 2026 16:00:00 GMT"},
+            )
+
+    clk = ServerClock(
+        session=DateHeaderSession(),
+        time_fn=lambda: 1796054400.0,
+        mono_fn=lambda: 10.0,
+        sleep_fn=lambda _: None,
+    )
+    res = clk.sync(samples=2, warmup=0)
+    assert "HTTP Date" in res.source
+
+    pauses = []
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = FakeU2Driver([LOGIN_XML, LOGIN_XML, ORDER_CONFIRM_XML])
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        pause_handler=lambda msg: pauses.append(msg),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    res_bot = bot.run()
+    assert res_bot.status == RunStatus.DRY_RUN_DONE
+    assert len(pauses) == 1
+    assert "登录" in pauses[0]

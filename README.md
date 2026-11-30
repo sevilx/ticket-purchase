@@ -1,38 +1,39 @@
-# Damai Ticket Automation (Android `uiautomator2` Turbo Engine & PC Web)
+# Damai Mobile Ticket Assistant (`uiautomator2` Turbo Engine)
 
-A modernized, cross-platform ticket-purchasing assistant for Damai (`cn.damai`), featuring a pure-Python **`uiautomator2` Turbo Engine** for real Android devices alongside the legacy Selenium Web module.
+A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, built around `uiautomator2`, `adbutils`, and `uv`.
 
 > **Safety & Compliance Notice**
-> - **No Anti-Bot / CAPTCHA Bypass**: When login, slider verification, or online seat selection appears, the bot alerts you with sound cues and pauses/monitors until you complete the step manually on your phone.
-> - **No Auto-Payment**: As soon as the order is locked and enters the payment/checkout screen, the bot alerts you and stops immediately without closing the Damai app.
-> - **Zero System Settings Tampering**: Unlike legacy Appium scripts, this engine never switches your keyboard/IME, never disables Android window animations, and never force-kills the Damai app.
+> - **No Anti-Bot / CAPTCHA Bypass**: Slider verification, login prompts, and online seat maps trigger audible alerts and pause/monitor until you complete them manually on your phone.
+> - **No Auto-Payment**: As soon as an order is locked onto the payment or pending-payment screen (`PageState.PAYMENT_PAGE`), the bot alerts you and stops without closing Damai.
+> - **Zero System Settings Tampering**: Never switches your phone keyboard/IME, never disables Android window animations, and never force-kills the Damai app.
 
 ---
 
 ## Key Highlights
 
-1. **Zero Appium / Zero Node.js Setup**: Powered by pure Python `uiautomator2` + `adbutils` (with bundled `adb` binary) managed through `uv`. Works identically on **Windows, macOS, and Linux**.
+1. **Mobile-Only & Zero Appium**: Pure Python `uiautomator2` + bundled `adb` via `adbutils`. No Node.js, no Appium server, no emulator required. Cross-platform on **Windows, macOS, and Linux**.
 2. **Damai Official MTOP Millisecond Clock Sync (`damai-clock`)**:
-   - Measures clock offset against `https://mtop.damai.cn/gw/mtop.common.getTimestamp/` using Keep-Alive HTTP sessions and Min-RTT filtering.
-   - Automatically re-syncs ~15 seconds before drop time and spins tightly on `time.perf_counter()` during the final 60 ms to fire at `target_time - lead_time_ms`.
-3. **Hot-Coordinate Pre-Lock & Event-Driven Loop**:
-   - Pre-locks the purchase button coordinates before a scheduled drop so the first tap fires with zero `dump_hierarchy` delay.
-   - Uses compressed hierarchy dumps (`compressed=True, pretty=False`, ~55 ms) and short 20 ms event-driven polling instead of fixed sleeps.
+   - Measures clock offset against `https://mtop.damai.cn/gw/mtop.common.getTimestamp/` using Keep-Alive HTTP reuse and Min-RTT filtering.
+   - Re-syncs ~15 seconds before drop time and spins tightly on `time.perf_counter()` during the final 60 ms to fire at `target_time - lead_time_ms`.
+3. **Hot-Coordinate Pre-Lock & Event-Driven Execution**:
+   - Pre-locks the purchase button coordinates before a scheduled drop for zero-`dump_hierarchy` first-tap latency.
+   - Uses compressed XML hierarchy dumps (`compressed=True, pretty=False`) and 20 ms event-driven polling.
 4. **Adaptive Hidden-Text Price Probing & Misbuy Guard**:
-   - Modern Damai mobile builds hide accessibility text on session/tier cards while keeping nested out-of-stock tags and live bottom unit prices (`cn.damai:id/tv_price`).
-   - Automatically skips out-of-stock cards, probes available tiers via live `tv_price`, remembers the resolved index across retries, and aborts if an explicit `price_index` mismatches your target price.
+   - Automatically skips nested out-of-stock cards, probes live `cn.damai:id/tv_price` values, remembers the matched index across retries, and aborts if an explicit `price_index` mismatches your target price.
 5. **Congestion Dialog Breakout**:
-   - Automatically dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
+   - Dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
 6. **Online Seat Selection Handoff**:
-   - Detects seat-map screens, sounds an alert, and automatically resumes attendee selection and order submission as soon as you finish picking seats and confirm.
+   - Alerts you when an online seat map appears and automatically resumes attendee selection and submission right after you confirm your seats.
 7. **Restock Watch Mode (`--watch`)**:
-   - Continuously refreshes SKU availability with jittered intervals (`0.75x–1.25x`) and instantly grabs tickets the moment dropped/cancelled inventory returns.
+   - Refreshes SKU availability with jittered intervals (`0.75x–1.25x`) and grabs dropped tickets as soon as stock returns.
+8. **USB Auto-Priority**:
+   - Automatically prefers a single connected USB device even when wireless ADB debugging is also present.
 
 ---
 
 ## Cross-Platform Installation (`uv`)
 
-### 1. Install `uv` (if not already installed)
+### 1. Install `uv`
 - **Windows (PowerShell)**:
   ```powershell
   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
@@ -42,7 +43,7 @@ A modernized, cross-platform ticket-purchasing assistant for Damai (`cn.damai`),
   curl -LsSf https://astral.sh/uv/install.sh | sh
   ```
 
-### 2. Clone and Sync Dependencies
+### 2. Clone & Sync
 ```bash
 git clone https://github.com/sevilx/ticket-purchase.git
 cd ticket-purchase
@@ -50,36 +51,47 @@ uv sync
 ```
 
 ### 3. Prepare Your Android Device
-1. Enable **Developer Options** -> **USB Debugging** on your Android phone (on Xiaomi/OPPO/OnePlus devices, also enable **USB Debugging (Security Settings)** to allow simulated taps).
-2. Connect via USB and accept the **"Always allow from this computer"** prompt.
-3. Log in to the **Damai** app beforehand and pre-register your real-name attendees.
-4. If your phone runs tools that hold the single Android `UiAutomation` accessibility slot (e.g., **GKD** `li.songe.gkd` in ADB/Shizuku privileged mode), temporarily pause them while running the bot.
+1. Enable **Developer Options** -> **USB Debugging** (and **USB Debugging (Security Settings)** on Xiaomi/OPPO/OnePlus ROMs).
+2. Connect via USB and accept **"Always allow from this computer"**.
+3. Sign in to **Damai** beforehand and pre-register your real-name attendee(s).
+4. Temporarily pause any app holding the single Android `UiAutomation` slot (such as **GKD** `li.songe.gkd` in ADB/Shizuku privileged mode).
 
 ---
 
-## CLI Commands
+## CLI Reference
 
 ```bash
-# 1. Run full environment diagnostics (Python, bundled ADB, config, USB device, Damai app, MTOP clock)
+# 1. Full environment diagnostics (Python, bundled ADB, config, USB phone, Damai app, MTOP clock)
 uv run damai-check
 
-# 2. Measure clock offset and recommended lead_time_ms against Damai MTOP servers
+# 2. Measure clock offset & recommended lead_time_ms against Damai MTOP
 uv run damai-clock
 
-# 3. Read-only hierarchy inspector (identify page state, date/price indices, and sold-out tags)
+# 3. Read-only hierarchy inspector (page state, session/price indices, out-of-stock tags)
 uv run damai-inspect
 
-# 4. Dry-run (stops cleanly before clicking Submit Order)
+# 4. Dry-run (stops cleanly before Submit Order)
 uv run damai-buy --dry-run
 
-# 5. Scheduled drop run (auto-syncs MTOP clock and fires early by lead_time_ms)
+# 5. Direct CLI overrides (great for quick runs or AI agents)
+uv run damai-buy --city "Shenzhen" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
+
+# 6. Scheduled drop
 uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80
 
-# 6. Restock watch mode (press Ctrl+C anytime to exit cleanly)
+# 7. Restock watch mode (press Ctrl+C anytime to exit cleanly with code 130)
 uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 ```
 
-All CLI commands handle `Ctrl+C` (`KeyboardInterrupt`) gracefully and exit with code `130` without touching phone settings or closing Damai.
+---
+
+## Using with AI Coding Agents (Antigravity / Codex / Claude Code)
+
+This repository includes dedicated agent instructions in [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md), including copy-ready prompts so your AI assistant can:
+- Update purchase parameters in `damai_appium/config.jsonc` or invoke `damai-buy` with CLI flags;
+- Calibrate `lead_time_ms` with `damai-clock` and launch a scheduled drop;
+- Start and monitor `--watch` restock loops;
+- Inspect changed Damai UI hierarchies via `damai-inspect` and update matchers safely.
 
 ---
 
@@ -112,42 +124,38 @@ All CLI commands handle `Ctrl+C` (`KeyboardInterrupt`) gracefully and exit with 
 }
 ```
 
-### Key Options
-- `device_serial`: Target Android serial (leave `null` when only one authorized device is connected).
-- `date` / `date_index`: Matches multiple date formats (`YYYY-MM-DD`, `YYYY.MM.DD`, `MM.DD`, etc.); when hidden by Damai, single-show events auto-select `index=0`, and multi-show events can use `date_index`.
-- `price` / `price_index`: Enforces digit-boundary matching (so `680` never matches `1680`) and verifies against `cn.damai:id/tv_price`.
-- `if_commit_order`: `true` submits the order and stops at the payment/pending-payment screen; `false` stops on the order confirmation screen.
-- `start_time` / `sync_server_time` / `lead_time_ms`: Scheduled drop execution with MTOP millisecond synchronization.
-- `watch_mode` / `watch_interval_sec` / `watch_max_minutes`: Continuous restock monitoring (`0` minutes = unlimited until stopped or purchased).
-
 ---
 
 ## Project Structure
 
 ```text
 ticket-purchase/
-├── damai_appium/              # Primary Android uiautomator2 Turbo Engine
-│   ├── clock.py               # Damai MTOP millisecond clock sync & precision wait
+├── AGENTS.md                  # AI agent playbook & ready-to-use prompts
+├── CLAUDE.md                  # Claude Code quick instructions
+├── README.md                  # Main documentation
+├── QUICK_START.md             # 3-step quick start guide
+├── pyproject.toml             # PEP 621 & uv project configuration
+├── damai_appium/              # Android uiautomator2 Turbo Engine
+│   ├── clock.py               # Damai MTOP millisecond clock sync & precision spin wait
 │   ├── alert.py               # Non-blocking sound alerts (payment, captcha, seat map)
 │   ├── matcher.py             # Compressed XML parser, subtree tags & page state machine
-│   ├── device.py              # ADB discovery, Android 17 compatibility & foreground guard
-│   ├── bot.py                 # Turbo purchase, congestion breakout, seat handoff & watch mode
+│   ├── device.py              # Bundled ADB discovery, USB priority & Android 17 guards
+│   ├── bot.py                 # Purchase engine, congestion breakout, seat handoff & watch mode
 │   ├── inspector.py           # Environment diagnostics & read-only hierarchy inspector
 │   ├── cli.py                 # Entrypoints: damai-check, damai-clock, damai-inspect, damai-buy
-│   └── config.jsonc           # JSONC configuration file
-├── damai/                     # Legacy PC Web automation (Selenium)
-├── tests/                     # Unit and setup validation test suite
-├── QUICK_START.md             # 3-step quick start guide
-└── pyproject.toml             # PEP 621 & uv project metadata
+│   ├── config.py              # JSONC parser & strict config validation
+│   ├── config.jsonc           # Default purchase configuration template
+│   └── app.md                 # Engine technical notes
+└── tests/                     # Automated unit & setup test suite
 ```
 
 ---
 
-## Troubleshooting
+## Troubleshooting & Testing
 
-- **`UiAutomationService already registered`**: Another service on the phone (such as GKD `li.songe.gkd` in privileged mode) holds the single `UiAutomation` slot. Temporarily pause it and re-run `uv run damai-inspect`.
-- **Android 17 (`API 37`) Notes**: `uiautomator2`'s `device.info` RPC throws `ApplicationSharedMemory not initialized` on Android 17, and `app_current()` may lag behind the active window. This engine avoids `driver.info` completely and verifies the foreground app directly from the hierarchy XML.
-- **Testing**: Run the unit test suite with:
+- **`UiAutomationService already registered`**: Pause GKD (`li.songe.gkd`) privileged mode or any other active accessibility service, then re-run `uv run damai-inspect`.
+- **Android 17 (`API 37`) Notes**: `driver.info` triggers `ApplicationSharedMemory not initialized` and `app_current()` may lag; the engine avoids `driver.info` and checks foreground state directly from hierarchy XML.
+- **Run Tests with Coverage (`>= 80%`)**:
   ```bash
-  uv run pytest tests/unit/test_damai_u2.py tests/unit/test_check_environment_windows.py tests/test_setup_validation.py --no-cov -o "addopts="
+  uv run pytest
   ```
