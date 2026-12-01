@@ -606,6 +606,7 @@ def test_bot_aborts_when_explicit_price_index_mismatches_tv_price():
         date="2026-12-31",
         price="看台680元",
         price_index=2,
+        strict_price_verify=True,
         users=["Attendee1"],
         max_retries=1,
         humanize_tap=False,
@@ -1714,3 +1715,1120 @@ def test_vision_ocr_fallback_when_engine_unavailable(monkeypatch):
     assert vision.get_ocr_engine() is None
     nodes = get_container_clickable_items(parse_hierarchy_xml(SKU_PAGE_XML), DEFAULT_PRICE_CONTAINER_ID)
     assert vision.ocr_recognize_nodes(FakeU2Driver([SKU_PAGE_XML]), nodes) == {}
+
+
+# ---------------------------------------------------------------------------
+# 11. 性能优化与防风控拟人节拍测试（rec-only / 截图复用 / 预热 / 同帧提交）
+# ---------------------------------------------------------------------------
+
+
+def test_vision_fast_cell_rec_and_low_conf_fallback_and_warmup(monkeypatch):
+    from PIL import Image
+    from damai_appium import vision
+
+    class FakeRapidOcr:
+        text_rec = object()
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, arr, use_det=True, use_cls=False, use_rec=True):
+            self.calls.append((use_det, use_cls, use_rec, arr.shape))
+            # 哑图预热：shape=(64, 64, 3) 且 use_det=True
+            if use_det and arr.shape[:2] == (64, 64):
+                return [], [0.0]
+            if not use_det and use_rec:
+                # index=0 给出高置信度，index=1 给出低置信度触发 det+rec 回退
+                if len(self.calls) == 2:
+                    return [["看台980元", 0.95]], [0.02]
+                return [["内", 0.40]], [0.02]
+            # det+rec 兜底：返回未命中的第二格中心坐标（位于 [520,1240][960,1440] 裁剪框内）
+            return (
+                [[[[100, 60], [300, 60], [300, 120], [100, 120]], "内场980元", 0.96]],
+                [0.05],
+            )
+
+    xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1240][960,1440]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1240][500,1440]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1240][960,1440]" />
+      </node>
+    </hierarchy>
+    """
+    nodes = get_container_clickable_items(parse_hierarchy_xml(xml), DEFAULT_PRICE_CONTAINER_ID)
+    engine = FakeRapidOcr()
+
+    monkeypatch.setattr(vision, "_OCR_ENGINE", engine)
+    monkeypatch.setattr(vision, "_OCR_INIT_FAILED", False)
+    monkeypatch.setattr(vision, "_OCR_WARMED_UP", False)
+    assert vision.warmup_ocr_engine() is True
+    assert engine.calls[0][:3] == (True, False, True)
+
+    shot_calls = {"n": 0}
+
+    class SpyShotDriver(FakeU2Driver):
+        def screenshot(self):
+            shot_calls["n"] += 1
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+    drv = SpyShotDriver([xml])
+    img = vision.capture_screenshot(drv)
+    assert img is not None and shot_calls["n"] == 1
+
+    # 传入复用截图不应再次触发 drv.screenshot()
+    res = vision.ocr_recognize_nodes(drv, nodes, engine=engine, screenshot_img=img, fast_rec_first=True)
+    assert shot_calls["n"] == 1
+    assert res == {0: "看台980元", 1: "内场980元"}
+    assert any(c[:3] == (False, False, True) for c in engine.calls)
+    assert any(c[:3] == (True, False, True) for c in engine.calls)
+
+
+def test_bot_adaptive_tap_pacing_and_cached_initial_xml():
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        min_tap_interval_ms=60,
+        humanize_tap=False,
+        sound_alert=False,
+        if_commit_order=True,
+    )
+    slept: list[float] = []
+    mono_now = [100.0]
+
+    def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        mono_now[0] += sec
+
+    # 首帧已停在确认订单页：ensure_damai_foreground 抓 1 次、同帧定位勾选与提交按钮无需再抓第 2 次确认页
+    class CountingDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([ORDER_CONFIRM_XML, PAYMENT_XML])
+            self.dump_count = 0
+
+        def dump_hierarchy(self) -> str:
+            self.dump_count += 1
+            return super().dump_hierarchy()
+
+    drv = CountingDriver()
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        sleep_fn=fake_sleep,
+        mono_fn=lambda: mono_now[0],
+        debug_dump_path=None,
+    )
+    # 模拟点击间隔刚过去 15ms 时自动补齐至 60ms；已超过 60ms 时不额外 sleep
+    bot._last_tap_mono = 99.985
+    bot._pace_before_tap()
+    assert len(slept) == 1 and abs(slept[0] - 0.045) < 1e-6
+
+    slept.clear()
+    bot._last_tap_mono = 99.900
+    bot._pace_before_tap()
+    assert slept == []
+
+    # 测试全流程首帧复用 + 确认页同帧提交 + 自适应节拍
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    # 关键：前台检测(1) + 轮询等待进入付款页(1)，首帧进入后续阶段与勾选->提交均未额外抓树
+    assert drv.dump_count <= 4
+
+
+def test_bot_reuses_screenshot_and_falls_back_from_fast_rec():
+    from PIL import Image
+
+    sku_same_price_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·周传雄演唱会" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,773][1142,1173]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,773][1142,973]" />
+        <node index="1" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,973][1142,1173]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1240][1000,1440]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1240][500,1440]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1240][960,1440]" />
+      </node>
+      <node index="3" text="980" resource-id="cn.damai:id/tv_price" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[100,2438][180,2522]" />
+      <node index="4" text="" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+
+    class FallbackOcrEngine:
+        text_rec = object()
+
+        def __call__(self, arr, use_det=True, use_cls=False, use_rec=True):
+            # 模拟 rec-only 首轮返回空或误识，迫使回退到 det+rec 识别出准确结果
+            if not use_det:
+                return [], [0.01]
+            if arr.shape[0] > 300:
+                return (
+                    [
+                        [[[100, 80], [500, 80], [500, 120], [100, 120]], "2026-12-31 周四", 0.99],
+                        [[[100, 280], [500, 280], [500, 320], [100, 320]], "2027-01-01 周五", 0.99],
+                    ],
+                    [0.02],
+                )
+            return (
+                [
+                    [[[50, 80], [300, 80], [300, 120], [50, 120]], "看台980元", 0.99],
+                    [[[500, 80], [800, 80], [800, 120], [500, 120]], "内场980元", 0.99],
+                ],
+                [0.02],
+            )
+
+    class SingleShotSkuDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([sku_same_price_xml, sku_same_price_xml, ORDER_CONFIRM_XML])
+            self.shot_count = 0
+
+        def screenshot(self):
+            self.shot_count += 1
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+        def dump_hierarchy(self) -> str:
+            if (949, 2479) in self.clicks:
+                return ORDER_CONFIRM_XML
+            return sku_same_price_xml
+
+    cfg = TicketConfig(
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = SingleShotSkuDriver()
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None, ocr_engine=FallbackOcrEngine())
+    res = bot.run()
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert res.metrics.get("ocr_ms", -1) >= 0
+    # 场次已选中时，场次识别与票档识别共享同一张截屏，整轮仅调用 1 次 screenshot()
+    assert drv.shot_count == 1
+    assert (740, 1340) in drv.clicks
+
+
+def test_config_min_tap_interval_validation():
+    assert TicketConfig(price="680", users=["Attendee1"]).min_tap_interval_ms == 50
+    with pytest.raises(ValueError, match="min_tap_interval_ms"):
+        TicketConfig(price="680", users=["Attendee1"], min_tap_interval_ms=-1).validate()
+    with pytest.raises(ValueError, match="min_tap_interval_ms"):
+        TicketConfig(price="680", users=["Attendee1"], min_tap_interval_ms=1001).validate()
+
+
+def test_vision_blank_screen_avoids_per_cell_det_explosion_and_no_double_det():
+    from PIL import Image
+    from damai_appium import vision
+
+    class BlankDetOcr:
+        text_rec = object()
+
+        def __init__(self):
+            self.det_calls = 0
+
+        def __call__(self, arr, use_det=True, use_cls=False, use_rec=True):
+            if use_det:
+                self.det_calls += 1
+            return [], [0.01]
+
+    xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1240][960,1640]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1240][500,1440]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1240][960,1440]" />
+        <node index="2" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1450][500,1640]" />
+        <node index="3" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1450][960,1640]" />
+      </node>
+    </hierarchy>
+    """
+    nodes = parse_hierarchy_xml(xml)
+    price_nodes = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+    engine = BlankDetOcr()
+    img = Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+    # 1. 空白图场景：整块 det+rec 无命中后，只调用 1 次 det，禁止触发 4 次空白格雪崩
+    res_map, used_det = vision.ocr_recognize_nodes_with_meta(
+        FakeU2Driver([xml]),
+        price_nodes,
+        engine=engine,
+        screenshot_img=img,
+        fast_rec_first=True,
+    )
+    assert res_map == {}
+    assert used_det is True
+    assert engine.det_calls == 1
+
+    # 2. _ocr_match_container 检测到 used_det=True 时，绝不二次重跑整套 det+rec
+    engine.det_calls = 0
+    cfg = TicketConfig(price="内场980元", users=["Attendee1"], humanize_tap=False, sound_alert=False)
+    bot = DamaiU2Bot(cfg, driver=FakeU2Driver([xml]), sleep_fn=lambda _: None, debug_dump_path=None, ocr_engine=engine)
+    metrics: dict[str, object] = {}
+    _, matched_map, matched_node = bot._ocr_match_container(
+        nodes=nodes,
+        target_nodes=price_nodes,
+        container_id=DEFAULT_PRICE_CONTAINER_ID,
+        matcher_fn=lambda enriched: find_best_price_node(enriched, target_price="内场980元", price_index=None),
+        screenshot_img=img,
+        metrics=metrics,
+        log_prefix="测试",
+        fast_rec_first=True,
+    )
+    assert matched_map == {}
+    assert matched_node is None
+    assert engine.det_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 12. 离线预校准零 OCR、双模式（路线 A 零回读 / 路线 B 盲打极速档）与建连减脂测试
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_store_merge_conflict_sanitization_and_run_calibrate(tmp_path, monkeypatch):
+    from damai_appium import calibration
+
+    cal_file = tmp_path / "cal.json"
+    p_detail = calibration.CalibrationProfile(
+        show_key=calibration.make_show_key("周传雄", "深圳"),
+        show_title="深圳·周传雄演唱会",
+        city="深圳",
+        buy_xy=(540, 2170),
+    )
+    calibration.save_calibration_profile(p_detail, path=cal_file)
+
+    p_sku = calibration.CalibrationProfile(
+        show_key=calibration.make_show_key("周传雄", "深圳"),
+        city="深圳",
+        date="2026-12-31",
+        date_index=0,
+        price="内场980元",
+        price_index=3,
+        date_xy=(608, 873),
+        price_xy=(740, 1340),
+        confirm_xy=(949, 2479),
+    )
+    merged = calibration.save_calibration_profile(p_sku, path=cal_file)
+    assert merged.buy_xy == (540, 2170)
+    assert merged.price_xy == (740, 1340)
+    assert merged.confirm_xy == (949, 2479)
+
+    store = calibration.load_calibration_store(cal_file)
+    hit = calibration.find_matching_profile(
+        store,
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+    )
+    assert hit is not None and hit.price_index == 3 and hit.price_xy == (740, 1340)
+
+    # 换用不同金额票档时，必须自动清洗冲突的 price_index/price_xy，保留有效通用坐标
+    diff_price = calibration.find_matching_profile(
+        store,
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+    )
+    assert diff_price is not None
+    assert diff_price.price_index is None and diff_price.price_xy is None
+    assert diff_price.confirm_xy == (949, 2479)
+
+    # 测试 run_calibrate 详情页 & 选票页 & 确认订单页采集（不保存真实姓名）
+    cal_out = tmp_path / "run_cal.json"
+    monkeypatch.setattr(calibration, "load_config", lambda _p=None: TicketConfig(keyword="周传雄", city="深圳", date="2026-12-31", price="看台680元", users=["Attendee1"]))
+    detail_with_title = DETAIL_PAGE_XML
+    assert calibration.run_calibrate(calibration_path=cal_out, driver=FakeU2Driver([detail_with_title])) == 0
+    assert calibration.run_calibrate(calibration_path=cal_out, driver=FakeU2Driver([SKU_PAGE_XML])) == 0
+    assert calibration.run_calibrate(calibration_path=cal_out, driver=FakeU2Driver([ORDER_CONFIRM_XML])) == 0
+    saved_store = calibration.load_calibration_store(cal_out)
+    prof = saved_store[calibration.make_show_key("周传雄", "深圳")]
+    assert prof.buy_xy == (540, 2170)
+    assert prof.price_index == 2
+    assert prof.confirm_xy == (540, 2170)
+    assert prof.submit_xy == (810, 2170)
+    assert "Attendee1" not in cal_out.read_text(encoding="utf-8")
+
+
+def test_route_a_skips_price_readback_and_uses_preset_users_and_same_frame_city():
+    same_frame_detail_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳" resource-id="cn.damai:id/tv_tour_city" class="android.widget.TextView"
+            package="cn.damai" clickable="true" selected="true" checked="false" enabled="true" bounds="[40,300][200,380]" />
+      <node index="1" text="立即购买" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+            class="android.widget.FrameLayout" package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2100][980,2240]" />
+    </hierarchy>
+    """
+    confirm_no_user_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="确认订单" resource-id="" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true" bounds="[40,100][300,180]" />
+      <node index="1" text="立即提交" resource-id="" class="android.widget.Button"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true" bounds="[600,2100][1020,2240]" />
+    </hierarchy>
+    """
+
+    class CountingDriver(FakeU2Driver):
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.dump_count = 0
+
+        def dump_hierarchy(self) -> str:
+            self.dump_count += 1
+            return super().dump_hierarchy()
+
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        date_index=1,
+        price="看台680元",
+        price_index=2,
+        strict_price_verify=False,
+        preset_users=True,
+        users=["MissingName"],
+        humanize_tap=False,
+        sound_alert=False,
+        min_tap_interval_ms=0,
+        calibration_path="",
+    )
+    hidden_selected_sku_xml = SKU_PAGE_XML.replace(
+        '<node index="1" text="2026.12.31 周四 19:30" resource-id="cn.damai:id/item_text" class="android.widget.TextView"\n          clickable="true" selected="false"',
+        '<node index="1" text="2026.12.31 周四 19:30" resource-id="cn.damai:id/item_text" class="android.widget.TextView"\n          clickable="true" selected="true"',
+    ).replace('text="看台680元"', 'text=""')
+    drv = CountingDriver([same_frame_detail_xml, hidden_selected_sku_xml, confirm_no_user_xml, PAYMENT_XML])
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res = bot.run()
+
+    assert res.status == RunStatus.REACHED_PAYMENT
+    # 城市已选中同帧点购买(1) + 选票页同帧点日期/票档/确定(1) + 确认页preset_users跳过找人直击提交(1) + 付款页(1) = 4 帧！
+    assert drv.dump_count == 4
+    assert (540, 2170) in drv.clicks
+    assert (810, 2170) in drv.clicks
+    assert "exec_ms" in res.metrics
+
+
+def test_route_b_blind_turbo_zero_mid_dump_combo_and_pacing(tmp_path):
+    from damai_appium import calibration
+
+    cal_file = tmp_path / "blind_cal.json"
+    calibration.save_calibration_profile(
+        calibration.CalibrationProfile(
+            show_key=calibration.make_show_key("周传雄", "深圳"),
+            show_title="深圳·周传雄演唱会",
+            city="深圳",
+            date="2026-12-31",
+            date_index=0,
+            price="内场980元",
+            price_index=1,
+            buy_xy=(540, 2170),
+            date_xy=(608, 873),
+            price_xy=(740, 1340),
+            confirm_xy=(949, 2479),
+            submit_xy=(810, 2170),
+        ),
+        path=cal_file,
+    )
+
+    hidden_sku_only_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·周传雄演唱会" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,773][1142,1173]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,773][1142,973]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1240][1000,1440]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1240][500,1440]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1240][960,1440]" />
+      </node>
+    </hierarchy>
+    """
+    confirm_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="确认订单" resource-id="" class="android.widget.TextView" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[40,100][300,180]" />
+      <node index="1" text="立即提交" resource-id="" class="android.widget.Button" package="cn.damai"
+            clickable="true" selected="false" checked="false" enabled="true" bounds="[600,2100][1020,2240]" />
+    </hierarchy>
+    """
+    slept: list[float] = []
+    mono_now = [10.0]
+
+    def adv_sleep(sec: float) -> None:
+        slept.append(sec)
+        mono_now[0] += sec
+
+    class BlindCountingDriver(FakeU2Driver):
+        def __init__(self):
+            # 第0帧(前台检测+判断进入SKU页) -> 第1帧(SKU就绪触发盲打连击) -> 第2帧(确认页直击提交) -> 第3帧(付款页)
+            super().__init__([hidden_sku_only_xml, hidden_sku_only_xml, confirm_xml, PAYMENT_XML])
+            self.dump_count = 0
+
+        def dump_hierarchy(self) -> str:
+            self.dump_count += 1
+            return super().dump_hierarchy()
+
+        def screenshot(self):
+            raise AssertionError("预校准命中后不得在开抢热路径调用 screenshot()！")
+
+    cfg = TicketConfig(
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+        users=["Attendee1"],
+        blind_turbo=True,
+        preset_users=True,
+        blind_tap_interval_ms=35,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path=str(cal_file),
+    )
+    drv = BlindCountingDriver()
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        sleep_fn=adv_sleep,
+        mono_fn=lambda: mono_now[0],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("blind_sku") is True
+    assert res.metrics.get("calibrated") is True
+    # 选票页零中途抓树：前台(1) + SKU就绪连击(1) + 确认订单(1) + 付款(1) = 共 4 帧！
+    assert drv.dump_count == 4
+    assert (740, 1340) in drv.clicks
+    assert (949, 2479) in drv.clicks
+    assert (810, 2170) in drv.clicks
+    assert any(abs(s - 0.035) < 1e-6 for s in slept)
+
+
+def test_device_connect_reuses_probe_xml_and_skips_props(monkeypatch):
+    prop_called = {"n": 0}
+
+    class FakeProp:
+        @property
+        def model(self):
+            prop_called["n"] += 1
+            return "PLZ110"
+
+        def get(self, _k):
+            prop_called["n"] += 1
+            return "17"
+
+    class FakeDev:
+        prop = FakeProp()
+
+    class FakeClient:
+        def list(self):
+            return [SimpleNamespace(serial="USB001", state="device")]
+
+        def device(self, serial):
+            return FakeDev()
+
+    class FakeJsonRpc:
+        def __init__(self):
+            self.saved_cfg = None
+
+        def getConfigurator(self):
+            return {"waitForIdleTimeout": 10000, "waitForSelectorTimeout": 10000, "actionAcknowledgmentTimeout": 500}
+
+        def setConfigurator(self, cfg):
+            self.saved_cfg = dict(cfg)
+
+    class ProbeU2Driver:
+        def __init__(self):
+            self.dump_calls = 0
+            self.settings = {}
+            self.jsonrpc = FakeJsonRpc()
+
+        def implicitly_wait(self, _sec):
+            pass
+
+        def dump_hierarchy(self, compressed=False, pretty=False):
+            self.dump_calls += 1
+            return '<hierarchy><node package="cn.damai" text="立即购买" /></hierarchy>'
+
+        def app_current(self):
+            return {"package": "cn.damai"}
+
+    monkeypatch.setattr(device.adbutils, "AdbClient", lambda host, port: FakeClient())
+    probe_drv = ProbeU2Driver()
+    monkeypatch.setattr(device.u2, "connect", lambda _s: probe_drv)
+
+    drv = device.connect_u2(None)
+    assert prop_called["n"] == 0
+    assert probe_drv.dump_calls == 1
+    assert probe_drv.jsonrpc.saved_cfg == {
+        "waitForIdleTimeout": 0,
+        "waitForSelectorTimeout": 0,
+        "actionAcknowledgmentTimeout": 0,
+    }
+
+    # ensure_damai_foreground 直接消费 _damai_probe_xml，不额外发 ADB/RPC 抓树
+    xml = device.ensure_damai_foreground(drv, "cn.damai")
+    assert "立即购买" in xml
+    assert probe_drv.dump_calls == 1
+
+
+def test_cli_new_speed_flags_and_calibrate(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeBot:
+        def __init__(self, cfg):
+            captured["cfg"] = cfg
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", FakeBot)
+    code = cli.main_buy(["--blind-turbo", "--preset-users", "--strict-price", "--tap-ms", "40", "--dry-run"])
+    assert code == 0
+    cfg = captured["cfg"]
+    assert isinstance(cfg, TicketConfig)
+    assert cfg.blind_turbo is True
+    assert cfg.preset_users is True
+    assert cfg.strict_price_verify is True
+    assert cfg.min_tap_interval_ms == 40
+    assert cfg.blind_tap_interval_ms == 40
+
+    cal_args: dict[str, object] = {}
+    monkeypatch.setattr(cli, "run_calibrate", lambda **kw: cal_args.update(kw) or 0)
+    assert cli.main_calibrate(["--artist", "周杰伦", "--city", "深圳", "--price", "980"]) == 0
+    assert cal_args["keyword"] == "周杰伦"
+    assert cal_args["city"] == "深圳"
+
+    with pytest.raises(ValueError, match="blind_tap_interval_ms"):
+        TicketConfig(price="680", users=["Attendee1"], blind_tap_interval_ms=-5).validate()
+
+
+def test_bot_tap_xy_uses_raw_inject_input_event_in_turbo_mode():
+    class RawTouchJsonRpc:
+        def __init__(self):
+            self.events = []
+            self.slow_clicks = []
+
+        def injectInputEvent(self, action, x, y, meta):
+            self.events.append((action, x, y, meta))
+
+        def click(self, x, y):
+            self.slow_clicks.append((x, y))
+
+    class RawTouchDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([DETAIL_PAGE_XML])
+            self.jsonrpc = RawTouchJsonRpc()
+
+    slept: list[float] = []
+    drv = RawTouchDriver()
+    cfg = TicketConfig(price="看台680元", users=["Attendee1"], turbo_mode=True, humanize_tap=True, calibration_path="")
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda s: slept.append(s), debug_dump_path=None)
+    bot._tap_xy(321, 654)
+
+    assert drv.jsonrpc.slow_clicks == []
+    assert drv.jsonrpc.events == [(0, 321, 654, 0), (1, 321, 654, 0)]
+    assert len(slept) == 1 and 0.008 <= slept[0] <= 0.015
+
+    # turbo_mode=False 回落使用 jsonrpc.click
+    cfg_std = TicketConfig(price="看台680元", users=["Attendee1"], turbo_mode=False, calibration_path="")
+    bot_std = DamaiU2Bot(cfg_std, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    bot_std._tap_xy(100, 200)
+    assert drv.jsonrpc.slow_clicks == [(100, 200)]
+
+
+def test_ocr_price_hit_persists_price_index_for_next_blind_turbo_run(tmp_path):
+    from PIL import Image
+    from damai_appium import calibration
+
+    cal_file = tmp_path / "auto_persist_cal.json"
+    hidden_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·周传雄演唱会" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,401][1142,801]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,401][1142,601]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,969][968,1369]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,969][500,1169]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,969][960,1169]" />
+      </node>
+      <node index="3" text="" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+
+    class FakeOcr:
+        def __call__(self, arr):
+            return (
+                [
+                    [[[50, 40], [300, 40], [300, 120], [50, 120]], "看台980元", 0.99],
+                    [[[500, 40], [800, 40], [800, 120], [500, 120]], "内场980元", 0.99],
+                ],
+                None,
+            )
+
+    class TwoPhaseDriver(FakeU2Driver):
+        def __init__(self, allow_shot=True):
+            super().__init__([hidden_sku_xml, hidden_sku_xml, ORDER_CONFIRM_XML])
+            self.allow_shot = allow_shot
+
+        def screenshot(self):
+            if not self.allow_shot:
+                raise AssertionError("第二轮已加载离线校准档案，不得再调用 screenshot/OCR！")
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+        def dump_hierarchy(self) -> str:
+            if (949, 2479) in self.clicks:
+                return ORDER_CONFIRM_XML
+            return hidden_sku_xml
+
+    # 第 1 轮：无校准文件，通过 OCR 命中内场980元（index=1）并跳过回读直点确定，且把 price_index=1 存盘
+    cfg1 = TicketConfig(
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path=str(cal_file),
+    )
+    res1 = DamaiU2Bot(cfg1, driver=TwoPhaseDriver(allow_shot=True), sleep_fn=lambda _: None, debug_dump_path=None, ocr_engine=FakeOcr()).run()
+    assert res1.status == RunStatus.DRY_RUN_DONE
+    assert "ocr_ms" in res1.metrics
+
+    saved = calibration.load_calibration_store(cal_file)
+    prof = saved[calibration.make_show_key("周传雄", "深圳")]
+    assert prof.price_index == 1
+    assert prof.price_xy == (740, 1069)
+    assert prof.confirm_xy == (949, 2479)
+
+    # 第 2 轮：新启动 Bot 开启 --blind-turbo，加载档案直接 0ms OCR 命中盲打连击
+    cfg2 = TicketConfig(
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+        users=["Attendee1"],
+        blind_turbo=True,
+        preset_users=True,
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path=str(cal_file),
+    )
+    drv2 = TwoPhaseDriver(allow_shot=False)
+    res2 = DamaiU2Bot(cfg2, driver=drv2, sleep_fn=lambda _: None, debug_dump_path=None).run()
+    assert res2.status == RunStatus.DRY_RUN_DONE
+    assert res2.metrics.get("blind_sku") is True
+    assert "ocr_ms" not in res2.metrics
+    assert (740, 1069) in drv2.clicks and (949, 2479) in drv2.clicks
+
+
+def test_wait_price_container_stable_waits_for_scroll_settle(monkeypatch):
+    import time
+
+    def make_frame(top_y: int) -> str:
+        return f"""
+        <hierarchy rotation="0">
+          <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+                class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+                enabled="true" bounds="[74,{top_y}][968,{top_y + 400}]">
+            <node index="0" text="内场980元" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+                  clickable="true" selected="false" checked="false" enabled="true" bounds="[74,{top_y}][500,{top_y + 200}]" />
+          </node>
+        </hierarchy>
+        """
+
+    # 模拟大麦点完场次后头图折叠：1741 -> 1520 -> 1369 -> 1369(静止)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    drv = FakeU2Driver([make_frame(1741), make_frame(1520), make_frame(1369), make_frame(1369)])
+    cfg = TicketConfig(price="内场980元", users=["Attendee1"], calibration_path="")
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=time.sleep, debug_dump_path=None)
+
+    settled = bot._wait_price_container_stable([], prev_top_y=1741)
+    assert bot._get_price_container_top_y(settled) == 1369
+    assert settled[1].center == (287, 1469)
+
+
+def test_order_wait_in_place_recovery_retaps_shifted_price_and_confirm():
+    shifted_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1369][968,1769]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[594,1369][968,1569]" />
+      </node>
+      <node index="1" text="0" resource-id="cn.damai:id/tv_price" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[100,2438][180,2522]" />
+      <node index="2" text="" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+    mono_now = [10.0]
+
+    def adv_sleep(sec: float) -> None:
+        mono_now[0] += max(sec, 0.30)
+
+    drv = FakeU2Driver([shifted_sku_xml, shifted_sku_xml, ORDER_CONFIRM_XML])
+    cfg = TicketConfig(
+        price="内场980元",
+        price_index=0,
+        users=["Attendee1"],
+        preset_users=True,
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+        min_tap_interval_ms=0,
+        calibration_path="",
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        sleep_fn=adv_sleep,
+        mono_fn=lambda: mono_now[0],
+        time_fn=lambda: mono_now[0],
+        debug_dump_path=None,
+    )
+    steps: list[str] = []
+    metrics: dict[str, object] = {}
+    res = bot._step_select_users_and_commit(steps, metrics)
+
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert metrics.get("sku_recoveries") == 1
+    assert (781, 1469) in drv.clicks
+    assert (949, 2479) in drv.clicks
+
+
+def test_viewport_guard_and_adb_fast_tapper_and_combo_execution(monkeypatch):
+    from damai_appium.matcher import DEFAULT_PERFORM_CONTAINER_ID, get_viewport_size, is_node_in_viewport
+
+    sliding_in_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[0,0][1216,2640]">
+        <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+              class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+              enabled="true" bounds="[1290,773][2358,973]">
+          <node index="0" text="2026-12-31" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+                clickable="true" selected="false" checked="false" enabled="true" bounds="[1290,773][2358,973]" />
+        </node>
+      </node>
+    </hierarchy>
+    """
+    settled_xml = sliding_in_xml.replace("[1290,773][2358,973]", "[74,773][1142,973]") + ""
+    settled_xml = settled_xml.replace(
+        "</hierarchy>",
+        """
+        <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+              class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+              enabled="true" bounds="[74,1341][968,1741]">
+          <node index="0" text="内场980元" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+                clickable="true" selected="false" checked="false" enabled="true" bounds="[594,1341][968,1541]" />
+        </node>
+        <node index="3" text="确定" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+              package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+              bounds="[756,2402][1142,2556]" />
+        </hierarchy>""",
+    )
+    # 修正闭合标签：只保留最后一个 </hierarchy>
+    settled_xml = settled_xml.replace("</hierarchy>\n        <node index=\"2\"", '<node index="2"')
+
+    slide_nodes = parse_hierarchy_xml(sliding_in_xml)
+    vp = get_viewport_size(slide_nodes)
+    assert vp == (1216, 2640)
+    offscreen_item = get_container_clickable_items(slide_nodes, DEFAULT_PERFORM_CONTAINER_ID)[0]
+    assert is_node_in_viewport(offscreen_item, vp) is False
+    assert get_viewport_size([]) == (0, 0)
+    assert is_node_in_viewport(offscreen_item, (0, 0)) is True
+
+    # 1. 验证 AdbFastTapper 命令格式、重连与失败回退
+    sent_cmds: list[bytes] = []
+    fail_once = {"flag": True}
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def send(self, payload: bytes):
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                raise BrokenPipeError("broken")
+            sent_cmds.append(payload)
+
+        def close(self):
+            self.closed = True
+
+    class FakeAdbClient:
+        def device(self, serial):
+            return SimpleNamespace(shell=lambda _cmd, stream=True: FakeConn())
+
+    tapper = device.AdbFastTapper("DEV1", client_factory=lambda: FakeAdbClient())
+    assert tapper.tap(111, 222) is True
+    assert sent_cmds[-1] == b"input tap 111 222 &\n"
+    assert tapper.tap_sequence([(781, 1441), (949, 2479)], gap_sec=0.01) is True
+    assert sent_cmds[-1] == b"(input tap 781 1441; sleep 0.010; input tap 949 2479) &\n"
+    tapper.close()
+
+    broken_tapper = device.AdbFastTapper("DEV1", client_factory=lambda: (_ for _ in ()).throw(RuntimeError("no adb")))
+    assert broken_tapper.tap(1, 2) is False
+    assert broken_tapper.tap_sequence([]) is False
+
+    # 2. 验证视口滑入保护会跳过 x=1824 帧，滑入后再执行异步原子双连击
+    class FastTapDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([sliding_in_xml, sliding_in_xml, settled_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+            self._damai_fast_tapper = tapper
+
+    sent_cmds.clear()
+    drv = FastTapDriver()
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        date_index=0,
+        price="内场980元",
+        price_index=0,
+        blind_turbo=True,
+        preset_users=True,
+        humanize_tap=False,
+        sound_alert=False,
+        min_tap_interval_ms=0,
+        blind_tap_interval_ms=0,
+        calibration_path="",
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    res = bot.run()
+
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("blind_sku") is True
+    assert any(b"(input tap 781 1441; input tap 949 2479) &\n" == c for c in sent_cmds)
+    assert all(b"1824" not in c for c in sent_cmds)
+
+    # 3. 覆盖 _tap_xy 直连 fast_tapper 与 _tap_combo_xy(humanize_tap=True) 分支
+    sent_cmds.clear()
+    cfg.humanize_tap = True
+    bot._tap_xy(300, 400)
+    assert sent_cmds[-1] == b"input tap 300 400 &\n"
+    assert bot._tap_combo_xy([(700, 800), (900, 1000)]) is True
+    assert b"input tap " in sent_cmds[-1] and b";" in sent_cmds[-1]
+
+    # 4. 覆盖 run_calibrate 在隐藏文字选票页调用 OCR 校准路径
+    from PIL import Image
+    from damai_appium import calibration, vision
+
+    class FakeCalOcr:
+        def __call__(self, arr):
+            h = arr.shape[0]
+            if h > 300:
+                return ([[[[100, 60], [400, 60], [400, 120], [100, 120]], "2026-12-31 周四", 0.99]], None)
+            return ([[[[100, 40], [400, 40], [400, 100], [100, 100]], "内场980元", 0.99]], None)
+
+    monkeypatch.setattr(vision, "_OCR_ENGINE", FakeCalOcr())
+    monkeypatch.setattr(vision, "_OCR_INIT_FAILED", False)
+    cal_hidden_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·周传雄演唱会" resource-id="cn.damai:id/tv_title" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.widget.LinearLayout"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true" bounds="[74,773][1142,1173]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,773][1142,1100]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true" bounds="[74,1200][968,1400]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1200][500,1360]" />
+      </node>
+    </hierarchy>
+    """
+
+    class HiddenCalDrv(FakeU2Driver):
+        def screenshot(self):
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+    cal_hidden_out = (
+        Path(bot._calibration_file_path()) if bot._calibration_file_path() else None
+    )
+    assert cal_hidden_out is None
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "hidden_cal.json"
+        assert calibration.run_calibrate(
+            keyword="周传雄",
+            city="深圳",
+            date="2026-12-31",
+            price="内场980元",
+            calibration_path=p,
+            driver=HiddenCalDrv([cal_hidden_xml]),
+        ) == 0
+        assert calibration.load_calibration_store(p)["周传雄|深圳"].price_xy == (287, 1280)
+
+
+def test_sliding_window_viewport_visible_tap_cmd_input_and_home_guard(capsys):
+    from damai_appium.matcher import (
+        DEFAULT_PERFORM_CONTAINER_ID,
+        get_viewport_size,
+        get_visible_tap_point,
+    )
+
+    # 1. 状态栏 (0,0,1216,135) + 滑入窗口 (76,0,1292,2640) 混合帧不应被误判成高度 135
+    anim_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="com.android.systemui:id/status_bar" class="android.widget.FrameLayout"
+            package="com.android.systemui" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[0,0][1216,135]" />
+      <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[76,0][1292,2640]">
+        <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+              class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false"
+              checked="false" enabled="true" bounds="[400,773][1468,973]">
+          <node index="0" text="2026-12-31" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+                clickable="true" selected="false" checked="false" enabled="true" bounds="[400,773][1468,973]" />
+          <node index="1" text="2027-01-01" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+                clickable="true" selected="false" checked="false" enabled="true" bounds="[1290,773][2358,973]" />
+        </node>
+      </node>
+    </hierarchy>
+    """
+    anim_nodes = parse_hierarchy_xml(anim_xml)
+    vp = get_viewport_size(anim_nodes)
+    assert vp == (1216, 2640)
+
+    performs = get_container_clickable_items(anim_nodes, DEFAULT_PERFORM_CONTAINER_ID)
+    # 过半滑入 (400..1468 -> 可见交集 400..1216，占比 76%) 返回交集中心 (808, 873)
+    assert get_visible_tap_point(performs[0], vp) == (808, 873)
+    # 完全在屏幕外 (1290..2358) 被拦截
+    assert get_visible_tap_point(performs[1], vp) is None
+
+    # 2. AdbFastTapper probe_and_warmup 支持 cmd input tap 探测与异常回退
+    sent_probe_cmds: list[bytes] = []
+
+    class ProbeConn:
+        def send(self, payload: bytes):
+            sent_probe_cmds.append(payload)
+
+        def close(self):
+            pass
+
+    class CmdOkClient:
+        def device(self, serial):
+            def _shell(cmd, stream=False):
+                if stream:
+                    return ProbeConn()
+                return ""
+
+            return SimpleNamespace(shell=_shell)
+
+    cmd_tapper = device.AdbFastTapper("DEV1", client_factory=lambda: CmdOkClient())
+    assert cmd_tapper.probe_and_warmup() == "cmd input tap"
+    assert cmd_tapper.tap(100, 200) is True
+    assert sent_probe_cmds[-1] == b"cmd input tap 100 200 &\n"
+    assert cmd_tapper.tap_sequence([(100, 200), (300, 400)], gap_sec=0.01) is True
+    assert sent_probe_cmds[-1] == b"(cmd input tap 100 200; sleep 0.010; cmd input tap 300 400) &\n"
+    cmd_tapper.close()
+
+    class CmdUnsupportedClient:
+        def device(self, serial):
+            def _shell(cmd, stream=False):
+                if stream:
+                    return ProbeConn()
+                return "Unknown command: input"
+
+            return SimpleNamespace(shell=_shell)
+
+    fallback_tapper = device.AdbFastTapper("DEV1", client_factory=lambda: CmdUnsupportedClient())
+    assert fallback_tapper.probe_and_warmup() == "input tap"
+    fallback_tapper.close()
+
+    # 3. 首页误点保护：未开启 auto_navigate_from_home 时处于首页直接停止
+    home_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳" resource-id="cn.damai:id/id_pioneer_home_tab_container"
+            class="android.widget.TextView" package="cn.damai" clickable="true" selected="false"
+            checked="false" enabled="true" bounds="[40,120][140,180]" />
+      <node index="1" text="首页" resource-id="" class="android.widget.TextView" package="cn.damai"
+            clickable="true" selected="true" checked="false" enabled="true" bounds="[0,2400][300,2600]" />
+    </hierarchy>
+    """
+    home_drv = FakeU2Driver([home_xml])
+    home_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-31", price="内场980元", auto_navigate_from_home=False, calibration_path=""),
+        driver=home_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    home_res = home_bot.run()
+    assert home_res.status == RunStatus.FAILED
+    assert "首页" in home_res.message
+    assert home_drv.clicks == []
+
+    # 4. 选票分段指标 wait_sku_ms / perform_to_price_ms / price_to_confirm_ms 与战报输出
+    from damai_appium.bot import RunResult
+
+    home_bot._print_performance_report(
+        RunResult(
+            status=RunStatus.DRY_RUN_DONE,
+            message="ok",
+            elapsed_seconds=1.5,
+            metrics={
+                "exec_ms": 1200.0,
+                "sku_ms": 620.0,
+                "wait_sku_ms": 380.0,
+                "perform_to_price_ms": 180.0,
+                "price_to_confirm_ms": 60.0,
+            },
+        )
+    )
+    out = capsys.readouterr().out
+    assert "选票确认 620.0ms(进页380.0+出档180.0+连击60.0)" in out

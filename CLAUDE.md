@@ -11,7 +11,8 @@ Mobile-only Damai (`cn.damai`) Android real-device ticket assistant powered by p
 - Check device, config & clock: `uv run damai-check`
 - Measure MTOP server clock offset: `uv run damai-clock`
 - Inspect live phone hierarchy: `uv run damai-inspect`
-- Run purchase engine: `uv run damai-buy --dry-run`
+- Offline pre-calibration (0 ms OCR): `uv run damai-calibrate`
+- Run purchase engine (ultra-fast dry run): `uv run damai-buy --blind-turbo --preset-users --dry-run`
 
 ## Guidelines
 - Use `uv` for all dependency management and script execution.

@@ -15,6 +15,7 @@ import argparse
 import sys
 
 from damai_appium.bot import DamaiU2Bot
+from damai_appium.calibration import DEFAULT_CALIBRATION_PATH, run_calibrate
 from damai_appium.clock import ServerClock
 from damai_appium.config import load_config
 from damai_appium.inspector import run_env_check, run_inspect
@@ -77,6 +78,48 @@ def main_inspect(argv: list[str] | None = None) -> int:
         return 1
 
 
+def main_calibrate(argv: list[str] | None = None) -> int:
+    """离线预校准入口：在开抢前捕获目标演出的索引与热区坐标，实现 0ms OCR 开抢。"""
+    parser = argparse.ArgumentParser(description="离线预校准当前大麦页面（详情页/选票页/确认页）索引与热区坐标")
+    parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
+    parser.add_argument("--serial", help="指定 Android 设备序列号", default=None)
+    parser.add_argument("--artist", "--keyword", dest="keyword", help="指定目标表演者/演出名称", default=None)
+    parser.add_argument("--city", help="指定目标城市", default=None)
+    parser.add_argument("--date", help="指定目标场次日期", default=None)
+    parser.add_argument("--date-index", type=int, help="显式指定场次索引（从 0 开始）", default=None)
+    parser.add_argument("--price", help="指定目标票档", default=None)
+    parser.add_argument("--price-index", type=int, help="显式指定票档索引（从 0 开始）", default=None)
+    parser.add_argument("--users", help="可选：传入观演人姓名以记录确认页点击坐标（绝不写入名字到文件）", default=None)
+    parser.add_argument("--out", help="自定义校准档案保存路径", default=None)
+    args = parser.parse_args(argv)
+    try:
+        from pathlib import Path
+
+        parsed_users = (
+            [u.strip() for u in args.users.replace("，", ",").split(",") if u.strip()]
+            if args.users is not None
+            else None
+        )
+        return run_calibrate(
+            config_path=args.config,
+            serial=args.serial,
+            keyword=args.keyword,
+            city=args.city,
+            date=args.date,
+            date_index=args.date_index,
+            price=args.price,
+            price_index=args.price_index,
+            users=parsed_users,
+            calibration_path=Path(args.out) if args.out else DEFAULT_CALIBRATION_PATH,
+        )
+    except KeyboardInterrupt:
+        print(INTERRUPT_EXIT_MSG)
+        return 130
+    except Exception as exc:
+        print(f"❌ 校准失败：{exc}", file=sys.stderr)
+        return 1
+
+
 def main_buy(argv: list[str] | None = None) -> int:
     """手机端极速自动选票与回流票监控主入口。"""
     parser = argparse.ArgumentParser(description="启动大麦 App 手机端极速选票（付款需由本人手工操作）")
@@ -98,6 +141,11 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument("--watch", action="store_true", help="开启余票/回流票持续监控模式")
     parser.add_argument("--watch-interval", type=float, help="回流监控基础刷新间隔（秒）", default=None)
     parser.add_argument("--watch-minutes", type=float, help="回流监控最长持续分钟数（0 表示不限时）", default=None)
+    parser.add_argument("--blind-turbo", action="store_true", help="开启路线B盲打极速档：页面就绪后按预校准坐标零中途抓树连击")
+    parser.add_argument("--preset-users", action="store_true", help="信任大麦“抢票攻略”已预选观演人，进确认页跳过核对直击提交")
+    parser.add_argument("--strict-price", action="store_true", help="强制恢复底部 tv_price 严格回读核价（默认跳过回读立省200~450ms）")
+    parser.add_argument("--tap-ms", type=int, help="自定义连续点击基础间隔（毫秒，默认极速50ms / 盲打35ms）", default=None)
+    parser.add_argument("--calibration-file", help="指定预校准档案文件路径", default=None)
     args = parser.parse_args(argv)
 
     try:
@@ -137,13 +185,26 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.watch_interval_sec = args.watch_interval
         if args.watch_minutes is not None:
             cfg.watch_max_minutes = args.watch_minutes
+        if args.blind_turbo:
+            cfg.blind_turbo = True
+        if args.preset_users:
+            cfg.preset_users = True
+        if args.strict_price:
+            cfg.strict_price_verify = True
+        if args.tap_ms is not None:
+            cfg.min_tap_interval_ms = args.tap_ms
+            cfg.blind_tap_interval_ms = args.tap_ms
+        if args.calibration_file is not None:
+            cfg.calibration_path = args.calibration_file
         cfg.validate()
 
+        mode_label = "盲打极速档" if cfg.blind_turbo else ("极速流水线" if cfg.turbo_mode else "标准模式")
         print(
             f"🎫 任务配置：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '不限'} | "
             f"日期={cfg.date or '不限'} | 票档={cfg.price or f'index={cfg.price_index}'} | "
             f"观演人={','.join(cfg.users)} ({cfg.effective_ticket_count}张) | "
-            f"极速模式={'开启' if cfg.turbo_mode else '关闭'} | "
+            f"模式={mode_label} | 预选观演人={'开启' if cfg.preset_users else '关闭'} | "
+            f"严格核价={'开启' if cfg.strict_price_verify else '关闭'} | "
             f"回流监控={'开启' if cfg.watch_mode else '关闭'} | "
             f"演练模式={'是' if cfg.dry_run else '否'}"
         )

@@ -14,34 +14,44 @@ Get the mobile **Damai `uiautomator2` Turbo Engine** running in three steps on *
 2. On your Android device:
    - Enable **Developer Options -> USB Debugging** (plus **USB Debugging (Security Settings)** if shown on your ROM).
    - Connect via USB and accept **"Always allow from this computer"**.
-   - Log in to **Damai** beforehand and pre-register your attendee(s).
+   - Log in to **Damai** beforehand, pre-register your attendee(s), and optionally pre-select your attendee in Damai's **抢票攻略** (enables `--preset-users`).
 
 ---
 
-## Step 2: Check Device & Calibrate Clock
+## Step 2: Check Device, Calibrate Clock & Pre-Calibrate Target Show
 
 ```bash
 uv run damai-check
 uv run damai-clock
+
+# Optional: open the target SKU sheet on your phone to cache session/tier indices for 0 ms OCR
+uv run damai-calibrate --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元"
 ```
 
 Set your target `city`, `date`, `price`, and `users` in `damai_appium/config.jsonc` — or pass them directly as CLI flags (see Step 3). If an AI assistant (Antigravity / Codex / Claude Code) manages this for you, point it to `AGENTS.md`.
 
 ---
 
-## Step 3: Dry Run, Timed Drop, or Restock Watch
+## Step 3: Dry Run, Ultra-Fast Timed Drop, or Restock Watch
 
-Open the target event page on your phone, then run:
+Open the target event detail page on your phone, then run:
 
 ```bash
-# 1. Dry run (stops before Submit Order; add --auto-search if starting from Damai home)
-uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
+# 1. Dry run (stops before Submit Order & auto-records calibration coordinates for later --blind-turbo)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --dry-run
 
-# 2. Scheduled drop with MTOP server clock sync
-uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80
+# 2. Scheduled drop at maximum speed (MTOP clock sync + Route B combo taps + pre-selected attendee)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
 
 # 3. Restock watch mode (press Ctrl+C anytime to exit cleanly)
 uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 ```
+
+| Extra Flag | When to Use |
+| :--- | :--- |
+| `--blind-turbo` | Fastest mode after running `--dry-run` or `damai-calibrate` once (atomic `tier -> confirm` combo tap) |
+| `--preset-users` | You already pre-selected the attendee in Damai's 抢票攻略 on the phone |
+| `--strict-price` | Re-enable bottom `tv_price` readback verification after tapping a tier (slower by `200–450 ms`) |
+| `--tap-ms <N>` | Override minimum inter-tap pacing in milliseconds (`50` default turbo / `35` blind-turbo) |
 
 When slider verification, an online seat map, or the payment screen appears, the bot sounds an alert so you can finish it manually on your phone.

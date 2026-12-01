@@ -36,6 +36,11 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 | `if_commit_order` | 是否自动点提交订单 | `true`：自动点提交并进入付款页停手；`false`：停在确认订单页不提交 |
 | `start_time` / `--start-time` | 定时开抢时间 | 格式 `"YYYY-MM-DD HH:MM:SS"`，如 `"2026-12-01 12:00:00"`；立即运行填 `null` |
 | `lead_time_ms` / `--lead-ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒，建议先运行 `uv run damai-clock` 测算后填入推荐值 |
+| `blind_turbo` / `--blind-turbo` | 路线 B 盲打极速档 | `true`（推荐先演练或校准一次后开启）：选票页就绪后零中途抓树，按实时坐标原子连击「票档 → 确定」 |
+| `preset_users` / `--preset-users` | 预选观演人直冲提交 | `true`：信任你已在大麦 App「抢票攻略」中预选好观演人，进确认订单页跳过找人与勾选直接点提交 |
+| `strict_price_verify` / `--strict-price` | 严格回读底部核价 | `false`（默认）：已知/校准票档后跳过底部 `tv_price` 回读，立省 `200~450ms`；填 `true` 恢复严格核价 |
+| `min_tap_interval_ms` / `blind_tap_interval_ms` / `--tap-ms` | 防风控最小连击间隔(ms) | 默认普通极速 `50ms`（加抖动 `50~85ms`）、盲打极速 `35ms`（加抖动 `35~65ms`）；可用 `--tap-ms` 自定义 |
+| `calibration_path` / `--calibration-file` | 离线预校准档案路径 | 默认 `damai_appium/.damai_calibration.json`（已 `.gitignore`，**绝不写入观演人姓名**） |
 | `watch_mode` / `--watch` | 余票/回流监控开关 | `true`：缺货时自动刷新等待回流放票；`false`：常规单次抢票 |
 
 #### Option 1 — Pass CLI overrides directly（单次命令行传参，推荐，不污染仓库配置）
@@ -68,7 +73,13 @@ uv run damai-buy \
   "start_time": "2026-12-01 12:00:00",   // 定时开抢时间；立即试跑请设为 null
   "sync_server_time": true,              // 自动对齐大麦官方 MTOP 服务器毫秒时间
   "lead_time_ms": 80,                    // 开抢提前量（毫秒），可运行 uv run damai-clock 获取
-  "turbo_mode": true,                    // 极速事件驱动模式
+  "turbo_mode": true,                    // 极速事件驱动模式（含零空睡轮询与免 JVM cmd input tap 连击）
+  "blind_turbo": false,                  // 路线B盲打极速档：命中校准后选票页零中途抓树实时连击
+  "preset_users": false,                 // 信任大麦“抢票攻略”已预选观演人，确认页直冲提交
+  "strict_price_verify": false,          // 默认跳过底部 tv_price 回读提速；设为 true 恢复严格核价
+  "min_tap_interval_ms": 50,             // 默认极速模式最小点击间隔（ms）
+  "blind_tap_interval_ms": 35,           // 盲打极速档最小点击间隔（ms）
+  "calibration_path": null,              // 预校准档案路径（null 使用默认本地忽略文件）
   "congestion_retry_seconds": 20.0,      // 提交遭遇“前方拥堵”弹窗时持续突围秒数
   "humanize_tap": true,                  // 按钮安全热区 ±5px 自然微偏移
   "sound_alert": true,                   // 付款/滑块/选座声音提醒
@@ -78,7 +89,7 @@ uv run damai-buy \
 }
 ```
 
-### B. Pre-Flight Diagnostics & Clock Calibration
+### B. Pre-Flight Diagnostics, Clock Sync & Offline Calibration
 Always run these before a live drop:
 ```bash
 # 1. Check bundled ADB, USB device (auto-prefers single USB device), Damai install, config, and MTOP clock
@@ -87,17 +98,20 @@ uv run damai-check
 # 2. Measure exact MTOP clock offset & recommended lead_time_ms
 uv run damai-clock
 
-# 3. Read-only UI inspection (useful if Damai changes layout or hides text)
+# 3. Optional offline pre-calibration (open SKU/detail page on phone -> caches session/tier indices for 0 ms OCR)
+uv run damai-calibrate --artist "周杰伦" --city "深圳" --date "2026-12-31" --price "内场980元"
+
+# 4. Read-only UI inspection (useful if Damai changes layout or hides text)
 uv run damai-inspect --save-xml current_page.xml
 ```
 
-### C. Dry Run -> Timed Drop -> Restock Watch
+### C. Dry Run -> Ultra-Fast Timed Drop -> Restock Watch
 ```bash
-# 1. Dry run (selects session, tier, and attendee, then stops before Submit Order)
-uv run damai-buy --dry-run
+# 1. Dry run (stops before Submit Order & auto-records calibration indices/coordinates for blind-turbo)
+uv run damai-buy --artist "周杰伦" --city "深圳" --date "2026-12-31" --price "看台680元" --users "张三" --dry-run
 
-# 2. Timed drop with MTOP server clock sync & hot-coordinate pre-lock
-uv run damai-buy --artist "周杰伦" --start-time "2026-12-01 12:00:00" --lead-ms 80
+# 2. Ultra-fast timed drop (MTOP clock sync + Route B blind-turbo + pre-selected attendee in Damai strategy)
+uv run damai-buy --artist "周杰伦" --city "深圳" --date "2026-12-31" --price "看台680元" --users "张三" --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
 
 # 3. Continuous restock watch mode (jittered refresh until tickets return or Ctrl+C)
 uv run damai-buy --artist "周杰伦" --watch --watch-interval 2.0 --watch-minutes 30
@@ -114,11 +128,11 @@ The test suite enforces `>= 80%` branch+line coverage on `damai_appium`.
 
 ## 3. Ready-to-Use Prompts for Users（可直接复制给 Antigravity / Codex 使用的中文提示词）
 
-### 提示词 1 — 配置表演者与购票信息并先跑演练彩排
-> 请先阅读本仓库的 `AGENTS.md`。我要抢 `"周杰伦"` 的演唱会门票，帮我配置并演练大麦手机端购票：表演者填 `"周杰伦"`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。请先运行 `uv run damai-check` 检查手机 USB 连接和大麦状态；如果我手机还没点进演出页，可以加上 `--auto-search` 从首页自动搜索进入，然后用 `--dry-run` 演练运行 `uv run damai-buy` 到确认订单页停手（不要点提交订单），并把每一步结果汇报给我。
+### 提示词 1 — 离线预校准并先跑极限速度演练彩排
+> 请先阅读本仓库的 `AGENTS.md`。我要抢 `"周杰伦"` 的演唱会门票，帮我配置并演练大麦手机端极速购票：表演者填 `"周杰伦"`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。请先运行 `uv run damai-check` 检查手机 USB 连接和大麦状态；如果我已经手动打开了目标演出详情页（或先打开选票页运行 `uv run damai-calibrate` 记录 0ms OCR 校准档案），请用 `--dry-run` 演练运行 `uv run damai-buy` 到确认订单页停手（如果我在大麦「抢票攻略」里预选好了观演人可加上 `--blind-turbo --preset-users`），不要点提交订单，并把分段毫秒战报汇报给我。
 
-### 提示词 2 — 大麦官方毫秒校时 + 定时极速开抢
-> 请先阅读 `AGENTS.md`。我要抢 `"周杰伦"` 的票，请先帮我运行 `uv run damai-clock` 测算本机与大麦官方 MTOP 服务器的时钟偏移和推荐 `lead_time_ms`。然后用命令启动定时极速抢票：表演者 `--artist "周杰伦"`，开抢时间 `"2026-12-01 12:00:00"`，提前量填刚才测出的推荐 `--lead-ms`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。如果弹出滑块验证或在线选座请提醒我手划，进入付款/待付款界面后立刻停手让我自己付款。
+### 提示词 2 — 大麦官方毫秒校时 + 盲打极速定时开抢
+> 请先阅读 `AGENTS.md`。我要抢 `"周杰伦"` 的票，已在详情页准备好并在大麦抢票攻略预选了观演人 `"张三"`。请先帮我运行 `uv run damai-clock` 测算本机与大麦官方 MTOP 服务器的时钟偏移和推荐 `lead_time_ms`，确认本地校准档案已就绪后，用 `--blind-turbo --preset-users` 启动定时盲打极速抢票：表演者 `--artist "周杰伦"`，开抢时间 `"2026-12-01 12:00:00"`，提前量填刚才测出的推荐 `--lead-ms`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`。如果弹出滑块验证或在线选座请提醒我手划，进入付款/待付款界面后立刻停手让我自己付款。
 
 ### 提示词 3 — 开启余票 / 回流票持续监控
 > 请先阅读 `AGENTS.md`。当前 `"周杰伦"` 深圳站门票暂时缺货，请帮我用 `--watch` 模式持续监控余票和回流票：表演者 `"周杰伦"`，城市 `"深圳"`，日期 `"2026-12-31"`，票档 `"看台680元"`，观演人 `"张三"`，刷新间隔 `2.0` 秒，最长监控 `30` 分钟（命令示例：`uv run damai-buy --artist "周杰伦" --city "深圳" --date "2026-12-31" --price "看台680元" --users "张三" --watch --watch-interval 2.0 --watch-minutes 30`）。一旦抢进付款页请立刻响铃提醒我，不要自动付款。

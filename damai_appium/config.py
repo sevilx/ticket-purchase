@@ -148,8 +148,14 @@ class TicketConfig:
     sync_server_time: bool = True
     lead_time_ms: int = 80
     turbo_mode: bool = True
+    blind_turbo: bool = False
+    strict_price_verify: bool = False
+    preset_users: bool = False
     congestion_retry_seconds: float = 20.0
     humanize_tap: bool = True
+    min_tap_interval_ms: int = 50
+    blind_tap_interval_ms: int = 35
+    calibration_path: str | None = None
     sound_alert: bool = True
     watch_mode: bool = False
     watch_interval_sec: float = 2.0
@@ -208,6 +214,12 @@ class TicketConfig:
         if self.congestion_retry_seconds < 0:
             raise ValueError("配置错误：congestion_retry_seconds 不能为负数。")
 
+        if not (0 <= self.min_tap_interval_ms <= 1000):
+            raise ValueError("配置错误：min_tap_interval_ms 必须在 0 到 1000 毫秒之间。")
+
+        if not (0 <= self.blind_tap_interval_ms <= 1000):
+            raise ValueError("配置错误：blind_tap_interval_ms 必须在 0 到 1000 毫秒之间。")
+
         if self.watch_interval_sec < 0.5:
             raise ValueError("配置错误：watch_interval_sec 不能小于 0.5 秒，避免高频刷新触发风控。")
 
@@ -253,8 +265,14 @@ class TicketConfig:
             sync_server_time=bool(raw.get("sync_server_time", True)),
             lead_time_ms=int(raw.get("lead_time_ms", 80)),
             turbo_mode=bool(raw.get("turbo_mode", True)),
+            blind_turbo=bool(raw.get("blind_turbo", False)),
+            strict_price_verify=bool(raw.get("strict_price_verify", False)),
+            preset_users=bool(raw.get("preset_users", False)),
             congestion_retry_seconds=float(raw.get("congestion_retry_seconds", 20.0)),
             humanize_tap=bool(raw.get("humanize_tap", True)),
+            min_tap_interval_ms=int(raw.get("min_tap_interval_ms", 50)),
+            blind_tap_interval_ms=int(raw.get("blind_tap_interval_ms", 35)),
+            calibration_path=_opt_str(raw.get("calibration_path")),
             sound_alert=bool(raw.get("sound_alert", True)),
             watch_mode=bool(raw.get("watch_mode", False)),
             watch_interval_sec=float(raw.get("watch_interval_sec", 2.0)),

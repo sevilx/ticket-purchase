@@ -49,8 +49,26 @@
   // 定时开抢提前量（毫秒），抵消 USB 传输与按钮渲染延迟（默认 80ms，可通过 `uv run damai-clock` 查看建议值）
   "lead_time_ms": 80,
 
-  // 极速引擎模式：开启压缩 XML 抓树、事件驱动短轮询与热坐标预锁定
+  // 极速引擎模式：开启压缩 XML 抓树、零空睡事件轮询、免 JVM 异步连击与热坐标预锁定
   "turbo_mode": true,
+
+  // 路线 B 盲打极速档（等价于 --blind-turbo）：命中预校准后选票页零中途抓树实时坐标原子连击
+  "blind_turbo": false,
+
+  // 信任大麦“抢票攻略”已提前预选观演人（等价于 --preset-users），进入确认订单页跳过核对直冲提交
+  "preset_users": false,
+
+  // 是否强制启用底部 tv_price 严格回读核价（等价于 --strict-price）；默认 false 跳过回读以压榨选票速度
+  "strict_price_verify": false,
+
+  // 默认极速流水线防风控最小点击间隔（毫秒，最低可与 --tap-ms 联动调节）
+  "min_tap_interval_ms": 50,
+
+  // 盲打极速档（--blind-turbo）防风控最小点击间隔（毫秒）
+  "blind_tap_interval_ms": 35,
+
+  // 自定义离线预校准档案路径（null 表示使用默认的 damai_appium/.damai_calibration.json）
+  "calibration_path": null,
 
   // 遭遇“前方拥堵/人数过多”弹窗时的持续突围重试窗口（秒）
   "congestion_retry_seconds": 20.0,

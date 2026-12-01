@@ -1,0 +1,413 @@
+# -*- coding: UTF-8 -*-
+"""
+大麦 App 离线预校准模块（零 OCR 开抢基础）。
+
+核心职责：
+1. 在非抢票时间运行 `uv run damai-calibrate`，读取真机当前页面（详情页 / 选票页 / 确认订单页），
+   自动识别或读取隐藏文本场次与票档索引及全部可点击控件像素坐标，增量落盘至 `.damai_calibration.json`；
+2. 在极速模式或 `--blind-turbo` 盲打极速档开抢时，直接按演出/城市/日期/票档匹配并复用校准档案，
+   彻底跳过开抢热路径的 OCR 识别耗时与多轮抓树开销；
+3. 严禁向校准文件中保存任何观演人真实姓名或敏感证件信息。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from damai_appium.config import load_config
+from damai_appium.device import connect_u2
+from damai_appium.matcher import (
+    DEFAULT_PERFORM_CONTAINER_ID,
+    DEFAULT_PRICE_CONTAINER_ID,
+    PageState,
+    UiNode,
+    detect_page_state,
+    extract_price_amount,
+    fast_dump_hierarchy,
+    find_best_date_node,
+    find_best_price_node,
+    get_container_clickable_items,
+    get_show_title,
+    parse_hierarchy_xml,
+)
+from damai_appium.vision import capture_screenshot, enrich_container_nodes_with_ocr, ocr_recognize_nodes
+
+DEFAULT_CALIBRATION_PATH = Path(__file__).resolve().parent / ".damai_calibration.json"
+
+
+def _normalize_xy(val: Any) -> tuple[int, int] | None:
+    """将 JSON 中的 [x, y] 或元组安全规整为二元整数坐标。"""
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            return int(val[0]), int(val[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+@dataclass
+class CalibrationProfile:
+    """单场演出的预校准索引与热区坐标档案（绝不包含用户个人身份信息）。"""
+
+    show_key: str
+    show_title: str = ""
+    city: str = ""
+    date: str = ""
+    date_index: int | None = None
+    price: str = ""
+    price_index: int | None = None
+    buy_xy: tuple[int, int] | None = None
+    date_xy: tuple[int, int] | None = None
+    price_xy: tuple[int, int] | None = None
+    confirm_xy: tuple[int, int] | None = None
+    user_xy: tuple[int, int] | None = None
+    submit_xy: tuple[int, int] | None = None
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可安全写入 JSON 的字典。"""
+        data = asdict(self)
+        for key in ("buy_xy", "date_xy", "price_xy", "confirm_xy", "user_xy", "submit_xy"):
+            if data[key] is not None:
+                data[key] = [int(data[key][0]), int(data[key][1])]
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CalibrationProfile":
+        """从 JSON 字典反序列化 CalibrationProfile，兼容缺失字段。"""
+        return cls(
+            show_key=str(data.get("show_key") or "").strip(),
+            show_title=str(data.get("show_title") or "").strip(),
+            city=str(data.get("city") or "").strip(),
+            date=str(data.get("date") or "").strip(),
+            date_index=int(data["date_index"]) if data.get("date_index") is not None else None,
+            price=str(data.get("price") or "").strip(),
+            price_index=int(data["price_index"]) if data.get("price_index") is not None else None,
+            buy_xy=_normalize_xy(data.get("buy_xy")),
+            date_xy=_normalize_xy(data.get("date_xy")),
+            price_xy=_normalize_xy(data.get("price_xy")),
+            confirm_xy=_normalize_xy(data.get("confirm_xy")),
+            user_xy=_normalize_xy(data.get("user_xy")),
+            submit_xy=_normalize_xy(data.get("submit_xy")),
+            updated_at=str(data.get("updated_at") or "").strip(),
+        )
+
+
+def make_show_key(keyword: str = "", city: str = "", show_title: str = "") -> str:
+    """生成用于索引校准档案的唯一 key：优先 `keyword|city`，否则回落到演出完整标题。"""
+    kw = keyword.strip().lower()
+    ct = city.strip().lower()
+    if kw:
+        return f"{kw}|{ct}"
+    title = show_title.strip().lower()
+    if title:
+        return f"{title}|{ct}" if ct else title
+    return f"default|{ct}" if ct else "default"
+
+
+def load_calibration_store(path: Path = DEFAULT_CALIBRATION_PATH) -> dict[str, CalibrationProfile]:
+    """读取本地校准档案字典；文件不存在或格式损坏时安全返回空字典。"""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    store: dict[str, CalibrationProfile] = {}
+    for key, val in raw.items():
+        if isinstance(val, dict):
+            prof = CalibrationProfile.from_dict(val)
+            if not prof.show_key:
+                prof.show_key = str(key)
+            store[str(key)] = prof
+    return store
+
+
+def merge_calibration_profile(
+    existing: CalibrationProfile | None,
+    incoming: CalibrationProfile,
+) -> CalibrationProfile:
+    """增量合并两份档案：仅用 incoming 中非空字段更新 existing，支持分页面多次校准叠加。"""
+    if existing is None:
+        return CalibrationProfile.from_dict(incoming.to_dict())
+
+    merged = CalibrationProfile.from_dict(existing.to_dict())
+    merged.show_key = incoming.show_key or existing.show_key
+    for attr in ("show_title", "city", "date", "price", "updated_at"):
+        val = getattr(incoming, attr)
+        if val:
+            setattr(merged, attr, val)
+    for attr in ("date_index", "price_index", "buy_xy", "date_xy", "price_xy", "confirm_xy", "user_xy", "submit_xy"):
+        val = getattr(incoming, attr)
+        if val is not None:
+            setattr(merged, attr, val)
+    return merged
+
+
+def save_calibration_profile(
+    profile: CalibrationProfile,
+    path: Path = DEFAULT_CALIBRATION_PATH,
+) -> CalibrationProfile:
+    """读取现有档案、合并目标演出增量数据并写回磁盘。"""
+    if not profile.updated_at:
+        profile.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    store = load_calibration_store(path)
+    merged = merge_calibration_profile(store.get(profile.show_key), profile)
+    store[merged.show_key] = merged
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {k: v.to_dict() for k, v in store.items()}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+def _price_conflicts(stored_price: str, wanted_price: str) -> bool:
+    """判断两份票档描述是否明显冲突（数字金额不一致或核心分区词相反）。"""
+    sp = stored_price.strip()
+    wp = wanted_price.strip()
+    if not sp or not wp:
+        return False
+    sa = extract_price_amount(sp)
+    wa = extract_price_amount(wp)
+    if sa is not None and wa is not None and abs(sa - wa) > 0.01:
+        return True
+    for area in ("看台", "内场", "VIP", "包厢", "亲子"):
+        if area in wp and any(other in sp for other in ("看台", "内场", "VIP", "包厢", "亲子") if other != area):
+            if area not in sp:
+                return True
+    return False
+
+
+def _sanitize_profile_for_request(
+    prof: CalibrationProfile,
+    *,
+    date: str,
+    price: str,
+) -> CalibrationProfile | None:
+    """返回一份浅拷贝并清理与本次请求 date/price 明显冲突的字段，避免换档位时点错旧坐标。"""
+    clean = CalibrationProfile.from_dict(prof.to_dict())
+    if date.strip() and clean.date and date.strip() != clean.date.strip():
+        clean.date_index = None
+        clean.date_xy = None
+        clean.date = ""
+    if _price_conflicts(clean.price, price):
+        clean.price_index = None
+        clean.price_xy = None
+        clean.price = ""
+    if not any(
+        [
+            clean.buy_xy,
+            clean.date_xy,
+            clean.price_xy,
+            clean.confirm_xy,
+            clean.submit_xy,
+            clean.date_index is not None,
+            clean.price_index is not None,
+        ]
+    ):
+        return None
+    return clean
+
+
+def find_matching_profile(
+    store: dict[str, CalibrationProfile],
+    *,
+    keyword: str = "",
+    city: str = "",
+    date: str = "",
+    price: str = "",
+    show_title: str = "",
+) -> CalibrationProfile | None:
+    """按表演者/城市/标题从离线校准仓库检索最匹配的档案，并自动过滤冲突日期或价位字段。"""
+    if not store:
+        return None
+
+    direct_key = make_show_key(keyword=keyword, city=city, show_title=show_title)
+    if direct_key in store:
+        return _sanitize_profile_for_request(store[direct_key], date=date, price=price)
+
+    kw = keyword.strip().lower()
+    ct = city.strip().lower()
+    st = show_title.strip().lower()
+
+    best_score = -1
+    best_prof: CalibrationProfile | None = None
+    for prof in store.values():
+        score = 0
+        p_key = prof.show_key.lower()
+        p_title = prof.show_title.lower()
+        p_city = prof.city.lower()
+        if ct and p_city:
+            if ct != p_city:
+                continue
+            score += 2
+        if kw and (kw in p_key or kw in p_title):
+            score += 5
+        elif st and p_title and (st in p_title or p_title in st):
+            score += 4
+        if score > best_score:
+            best_score = score
+            best_prof = prof
+
+    if best_prof is not None and best_score >= 4:
+        return _sanitize_profile_for_request(best_prof, date=date, price=price)
+    return None
+
+
+def _pick_first(nodes: list[UiNode], *, resource_ids: tuple[str, ...] = (), texts: tuple[str, ...] = ()) -> UiNode | None:
+    """在校准抓取阶段按 resource-id 或精准文本定位控件。"""
+    for n in nodes:
+        if n.enabled and n.bounds is not None and resource_ids and n.resource_id in resource_ids:
+            return n
+    for t in texts:
+        for n in nodes:
+            if n.enabled and n.bounds is not None and (n.text.strip() == t or n.content_desc.strip() == t):
+                return n
+    return None
+
+
+def run_calibrate(
+    *,
+    config_path: str | None = None,
+    serial: str | None = None,
+    keyword: str | None = None,
+    city: str | None = None,
+    date: str | None = None,
+    date_index: int | None = None,
+    price: str | None = None,
+    price_index: int | None = None,
+    users: list[str] | None = None,
+    calibration_path: Path = DEFAULT_CALIBRATION_PATH,
+    driver: Any | None = None,
+) -> int:
+    """
+    连接真机采集当前大麦页面的索引与热区坐标并持久化到 `.damai_calibration.json`。
+    支持从详情页 / 选票页 / 确认订单页分步多次调用增量累积。
+    """
+    cfg = load_config(config_path)
+    eff_serial = serial or cfg.device_serial
+    eff_keyword = (keyword if keyword is not None else cfg.keyword).strip()
+    eff_city = (city if city is not None else cfg.city).strip()
+    eff_date = (date if date is not None else cfg.date).strip()
+    eff_date_index = date_index if date_index is not None else cfg.date_index
+    eff_price = (price if price is not None else cfg.price).strip()
+    eff_price_index = price_index if price_index is not None else cfg.price_index
+    eff_users = users if users is not None else cfg.users
+
+    drv = driver if driver is not None else connect_u2(eff_serial)
+    xml_str = fast_dump_hierarchy(drv)
+    nodes = parse_hierarchy_xml(xml_str)
+    state = detect_page_state(nodes)
+    title = get_show_title(nodes)
+
+    show_key = make_show_key(keyword=eff_keyword, city=eff_city, show_title=title)
+    profile = CalibrationProfile(
+        show_key=show_key,
+        show_title=title,
+        city=eff_city,
+        date=eff_date,
+        price=eff_price,
+    )
+
+    print("=" * 60)
+    print("🎯 大麦 App 离线预校准工具（开抢 0ms OCR 基础）")
+    print("=" * 60)
+    print(f"当前页面状态：{state.value} | 演出标题：{title or '(未识别)'}")
+    print(f"档案 Key：{show_key}")
+
+    if state == PageState.DETAIL_PAGE:
+        buy_btn = _pick_first(
+            nodes,
+            resource_ids=("cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",),
+            texts=("立即购买", "立即预订", "选座购买", "去购票"),
+        )
+        if buy_btn and buy_btn.center:
+            profile.buy_xy = buy_btn.center
+            print(f"  ✓ 已记录详情页购买按钮坐标 buy_xy={buy_btn.center}")
+        else:
+            print("  ! 未找到详情页底部购买按钮。")
+
+    elif state == PageState.SKU_SELECT_PAGE:
+        perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+        price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+
+        need_ocr_dates = bool(perform_items) and all(not n.combined_text for n in perform_items)
+        need_ocr_prices = bool(price_items) and all(not n.combined_text for n in price_items)
+        shot = capture_screenshot(drv) if (need_ocr_dates or need_ocr_prices) else None
+
+        work_nodes = nodes
+        if perform_items:
+            if need_ocr_dates and shot is not None:
+                ocr_dates = ocr_recognize_nodes(drv, perform_items, screenshot_img=shot, fast_rec_first=False)
+                work_nodes = enrich_container_nodes_with_ocr(work_nodes, ocr_dates, DEFAULT_PERFORM_CONTAINER_ID)
+                for idx_k, txt in sorted(ocr_dates.items()):
+                    print(f"  [场次 index={idx_k}] {txt}")
+            date_node = find_best_date_node(work_nodes, eff_date) if eff_date else None
+            if date_node is None and eff_date_index is not None:
+                date_node = find_best_date_node(work_nodes, "", date_index=eff_date_index) if False else next(
+                    (n for n in perform_items if n.index == eff_date_index), None
+                )
+            if date_node is None and len(perform_items) == 1:
+                date_node = perform_items[0]
+            if date_node is not None:
+                profile.date_index = date_node.index
+                profile.date_xy = date_node.center
+                print(f"  ✓ 已锁定目标场次：date_index={date_node.index}, date_xy={date_node.center}")
+
+        if price_items:
+            if need_ocr_prices and shot is not None:
+                ocr_prices = ocr_recognize_nodes(drv, price_items, screenshot_img=shot, fast_rec_first=True)
+                if not ocr_prices:
+                    ocr_prices = ocr_recognize_nodes(drv, price_items, screenshot_img=shot, fast_rec_first=False)
+                work_nodes = enrich_container_nodes_with_ocr(work_nodes, ocr_prices, DEFAULT_PRICE_CONTAINER_ID)
+                for idx_k, txt in sorted(ocr_prices.items()):
+                    print(f"  [票档 index={idx_k}] {txt}")
+            price_node = find_best_price_node(work_nodes, target_price=eff_price, price_index=eff_price_index)
+            if price_node is None and eff_price_index is not None:
+                price_node = next((n for n in price_items if n.index == eff_price_index), None)
+            if price_node is not None:
+                profile.price_index = price_node.index
+                profile.price_xy = price_node.center
+                print(f"  ✓ 已锁定目标票档：price_index={price_node.index}, price_xy={price_node.center}")
+
+        confirm_btn = _pick_first(
+            nodes,
+            resource_ids=("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy"),
+            texts=("确定", "立即购买", "去结算"),
+        )
+        if confirm_btn and confirm_btn.center:
+            profile.confirm_xy = confirm_btn.center
+            print(f"  ✓ 已记录选票确认按钮坐标 confirm_xy={confirm_btn.center}")
+
+    elif state == PageState.ORDER_CONFIRM_PAGE:
+        if eff_users:
+            user_node = _pick_first(nodes, texts=(eff_users[0],))
+            if user_node and user_node.center:
+                profile.user_xy = user_node.center
+                print(f"  ✓ 已记录首位观演人坐标 user_xy={user_node.center}")
+        submit_btn = _pick_first(nodes, texts=("立即提交", "提交订单"))
+        if submit_btn and submit_btn.center:
+            profile.submit_xy = submit_btn.center
+            print(f"  ✓ 已记录提交订单按钮坐标 submit_xy={submit_btn.center}")
+    else:
+        print("⚠️  请先在手机上打开目标演出的【详情页】、【选场次/票档页】或【确认订单页】后再运行校准。")
+        return 1
+
+    saved = save_calibration_profile(profile, path=calibration_path)
+    print("-" * 60)
+    print(f"💾 校准档案已保存至：{calibration_path}")
+    print(
+        f"当前已累计：date_index={saved.date_index} | price_index={saved.price_index} | "
+        f"buy_xy={saved.buy_xy} | date_xy={saved.date_xy} | price_xy={saved.price_xy} | "
+        f"confirm_xy={saved.confirm_xy} | submit_xy={saved.submit_xy}"
+    )
+    print("⚡ 推荐开抢命令（跳过 OCR + 盲打连击 + 信任大麦预选观演人）：")
+    kw_arg = f'--artist "{eff_keyword}" ' if eff_keyword else ""
+    print(f"   uv run damai-buy {kw_arg}--blind-turbo --preset-users")
+    print("=" * 60)
+    return 0

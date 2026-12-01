@@ -15,14 +15,16 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
 2. **Damai Official MTOP Millisecond Clock Sync (`damai-clock`)**:
    - Measures clock offset against `https://mtop.damai.cn/gw/mtop.common.getTimestamp/` using Keep-Alive HTTP reuse and Min-RTT filtering.
    - Re-syncs ~15 seconds before drop time and spins tightly on `time.perf_counter()` during the final 60 ms to fire at `target_time - lead_time_ms`.
-3. **Hot-Coordinate Pre-Lock & Event-Driven Execution**:
-   - Pre-locks the purchase button coordinates before a scheduled drop for zero-`dump_hierarchy` first-tap latency.
-   - Uses compressed XML hierarchy dumps (`compressed=True, pretty=False`) and 20 ms event-driven polling.
-4. **Offline Cropped OCR + Live `tv_price` Guard (`rapidocr-onnxruntime`)**:
-   - Modern Damai mobile builds hide accessibility text on session/tier cards while keeping nested out-of-stock tags and live bottom unit prices (`cn.damai:id/tv_price`).
-   - Performs a single fast offline OCR pass on cropped session/tier regions to distinguish multiple hidden-text dates (e.g., `2026-12-31` vs `2027-01-01`) and same-price tiers across zones (e.g., Infield vs Stand `980`), verified by live `tv_price` and automatic fallback probing.
-5. **Wrong-Show Guard & Auto-Search (`--artist` / `--auto-search`)**:
-   - Verifies the live show title against your target artist/keyword before picking tickets to prevent buying the wrong show, or searches from the Damai home screen automatically when `--auto-search` is enabled.
+3. **Dual Ultra-Fast Modes (`--blind-turbo` & `--preset-users`) + Persistent `cmd input tap` Combo Execution**:
+   - **Pre-Locked Drop + Persistent ADB Shell (`AdbFastTapper`)**: Probes and uses JVM-free `cmd input tap` (`~25 ms` native dispatch vs `input tap` JVM startup, auto-falling back on older ROMs) over a pre-warmed persistent ADB shell stream to fire non-blocking atomic ordered tap sequences (`tier -> confirm`).
+   - **Half-Screen Slide-In Early Tap + Zero-Sleep Polling**: Filters out system status bar bounds (`[0, 0, vw, 135]`) during activity transitions and triggers as soon as `>= 50%` of the target card enters the viewport (`get_visible_tap_point`), skipping fixed polling sleeps under live `turbo_mode`.
+   - **`0.18s` In-Place Fold Recovery + Segmented Latency Breakdown**: If Damai's delayed header fold shifts coordinates mid-tap, re-targets live bounds in place within `0.18s` and prints a granular breakdown (`wait_sku_ms + perform_to_price_ms + price_to_confirm_ms`).
+   - **Tunable Anti-Risk Pacing**: Defaults to `50–85 ms` (`min_tap_interval_ms`) in standard turbo and `35–65 ms` (`blind_tap_interval_ms`) in `--blind-turbo`, with `±4–5 px` humanize jitter (customizable via `--tap-ms`).
+4. **Offline Pre-Calibration (`damai-calibrate`) & 0 ms OCR + Live `tv_price` Guard (`rapidocr-onnxruntime`)**:
+   - Captures session/tier indices and tap coordinates beforehand via `uv run damai-calibrate` (or increments automatically during `--dry-run`) into git-ignored `damai_appium/.damai_calibration.json` (**never stores attendee names**) for `0 ms` OCR at drop time.
+   - When uncalibrated, runs a fast single-frame cropped offline OCR pass to distinguish multiple hidden-text dates and same-price tiers across zones (e.g., Infield vs Stand `980`), with optional `--strict-price` live `cn.damai:id/tv_price` readback verification.
+5. **Wrong-Show Guard, Auto-Search & Home-Page Misclick Protection (`--artist` / `--auto-search`)**:
+   - Verifies the live show title against your target artist/keyword before picking tickets, stops safely if left on the Damai home/mine tab without `--auto-search` (preventing accidental taps on the home city selector), or searches automatically when `--auto-search` is enabled.
 6. **Congestion Dialog Breakout**:
    - Dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
 7. **Online Seat Selection Handoff**:
@@ -73,18 +75,29 @@ uv run damai-clock
 # 3. Read-only hierarchy inspector (page state, session/price indices, out-of-stock tags)
 uv run damai-inspect
 
-# 4. Dry-run (stops cleanly before Submit Order)
-uv run damai-buy --dry-run
+# 4. Offline pre-calibration on SKU/detail page (caches session/tier indices & coordinates for 0 ms OCR)
+uv run damai-calibrate --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元"
 
-# 5. Direct CLI overrides (great for quick runs or AI agents)
-uv run damai-buy --artist "<ARTIST>" --auto-search --city "<CITY>" --date "2026-12-31" --price "680" --users "Attendee1" --dry-run
+# 5. Dry-run rehearsal (stops before Submit Order & auto-records calibration profile)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --dry-run
 
-# 6. Scheduled drop
-uv run damai-buy --start-time "2026-12-01 12:00:00" --lead-ms 80
+# 6. Ultra-fast live / scheduled drop (Route B blind-turbo + pre-selected attendee in Damai strategy)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
 
 # 7. Restock watch mode (press Ctrl+C anytime to exit cleanly with code 130)
 uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 ```
+
+### Recommended Fast-Drop Flags (`damai-buy`)
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--blind-turbo` | Off | Route B: skips mid-SKU hierarchy dumps once the SKU sheet appears and fires an atomic `tier -> confirm` combo tap |
+| `--preset-users` | Off | Trusts attendees pre-selected in Damai's built-in **抢票攻略**, skipping attendee lookup/tapping on the order confirmation page |
+| `--strict-price` | Off | Re-enables bottom `tv_price` readback verification after tapping a tier (off by default when `price_index` / calibration is known, saving `200–450 ms`) |
+| `--tap-ms <N>` | `50` / `35` | Overrides minimum tap interval (ms) for both standard turbo (`50 ms`) and `--blind-turbo` (`35 ms`) |
+| `--date-index <N>` / `--price-index <N>` | `None` | Explicit 0-based session/tier index overrides |
+| `--calibration-file <PATH>` | `.damai_calibration.json` | Custom path to store/load offline calibration profiles |
 
 ---
 
@@ -118,6 +131,12 @@ This repository includes dedicated agent instructions in [AGENTS.md](AGENTS.md) 
   "sync_server_time": true,
   "lead_time_ms": 80,
   "turbo_mode": true,
+  "blind_turbo": false,
+  "preset_users": false,
+  "strict_price_verify": false,
+  "min_tap_interval_ms": 50,
+  "blind_tap_interval_ms": 35,
+  "calibration_path": null,
   "congestion_retry_seconds": 20.0,
   "humanize_tap": true,
   "sound_alert": true,
@@ -140,12 +159,14 @@ ticket-purchase/
 ├── pyproject.toml             # PEP 621 & uv project configuration
 ├── damai_appium/              # Android uiautomator2 Turbo Engine
 │   ├── clock.py               # Damai MTOP millisecond clock sync & precision spin wait
+│   ├── calibration.py         # Offline index/coordinate pre-calibration store (0 ms OCR)
+│   ├── vision.py              # Cropped offline RapidOCR recognition for hidden SKU cards
 │   ├── alert.py               # Non-blocking sound alerts (payment, captcha, seat map)
-│   ├── matcher.py             # Compressed XML parser, subtree tags & page state machine
-│   ├── device.py              # Bundled ADB discovery, USB priority & Android 17 guards
-│   ├── bot.py                 # Purchase engine, congestion breakout, seat handoff & watch mode
+│   ├── matcher.py             # Compressed XML parser, half-screen viewport guard & state machine
+│   ├── device.py              # Bundled ADB discovery, AdbFastTapper (cmd input tap) & Android 17 guards
+│   ├── bot.py                 # Dual-route turbo engine, 0.18s fold recovery & watch mode
 │   ├── inspector.py           # Environment diagnostics & read-only hierarchy inspector
-│   ├── cli.py                 # Entrypoints: damai-check, damai-clock, damai-inspect, damai-buy
+│   ├── cli.py                 # Entrypoints: damai-check, damai-clock, damai-inspect, damai-calibrate, damai-buy
 │   ├── config.py              # JSONC parser & strict config validation
 │   ├── config.jsonc           # Default purchase configuration template
 │   └── app.md                 # Engine technical notes

@@ -584,3 +584,87 @@ def fast_dump_hierarchy(driver: Any) -> str:
         return driver.dump_hierarchy(compressed=True, pretty=False) or ""
     except TypeError:
         return driver.dump_hierarchy() or ""
+
+
+def get_viewport_size(nodes: list[UiNode]) -> tuple[int, int]:
+    """
+    从界面 XML 全屏根节点推导屏幕视口宽高 (width, height)。
+    优先查找高度 >= 400 的全屏节点；若正处于 Activity 滑入动画期间仅系统状态栏位于 (0, 0)，
+    则结合状态栏宽度与页面最大高度推算真实视口尺寸，防止状态栏 (1216, 135) 误当成全屏视口。
+    若精简 XML 未包含以 (0, 0) 为起点的根节点则返回 (0, 0) 表示不限制边界。
+    """
+    best_area = 0
+    best_size = (0, 0)
+    origin_max_w = 0
+    top_tall_max_h = 0
+    any_max_h = 0
+
+    for n in nodes:
+        if n.bounds is None:
+            continue
+        x1, y1, x2, y2 = n.bounds
+        if y2 > any_max_h:
+            any_max_h = y2
+        if y1 == 0 and y2 >= 400 and y2 > top_tall_max_h:
+            top_tall_max_h = y2
+        if x1 == 0 and y1 == 0 and x2 > 0 and y2 > 0:
+            if x2 > origin_max_w:
+                origin_max_w = x2
+            if y2 >= 400:
+                area = x2 * y2
+                if area > best_area:
+                    best_area = area
+                    best_size = (x2, y2)
+
+    if best_area > 0:
+        return best_size
+    if origin_max_w > 0:
+        inferred_h = top_tall_max_h or any_max_h
+        if inferred_h > 0:
+            return (origin_max_w, inferred_h)
+    return (0, 0)
+
+
+def get_visible_tap_point(
+    node: UiNode,
+    viewport: tuple[int, int],
+    min_visible_ratio: float = 0.5,
+) -> tuple[int, int] | None:
+    """
+    计算控件节点在当前屏幕视口内的安全可点中心点：
+    - 若视口尺寸未知 (<= 0)，直接返回 node.center；
+    - 否则计算节点边界与 [0, 0, vw, vh] 的可见交集，仅当交集宽高均达到原控件的
+      min_visible_ratio（默认 50%）时放行，并返回交集中心，实现滑入动画半屏抢跑且绝不点出屏幕外。
+    """
+    if node.bounds is None:
+        return None
+    vw, vh = viewport
+    if vw <= 0 or vh <= 0:
+        return node.center
+    x1, y1, x2, y2 = node.bounds
+    w = x2 - x1
+    h = y2 - y1
+    if w <= 0 or h <= 0:
+        return None
+    vx1 = max(0, x1)
+    vy1 = max(0, y1)
+    vx2 = min(vw, x2)
+    vy2 = min(vh, y2)
+    if vx2 <= vx1 or vy2 <= vy1:
+        return None
+    if (vx2 - vx1) / w < min_visible_ratio or (vy2 - vy1) / h < min_visible_ratio:
+        return None
+    return (vx1 + vx2) // 2, (vy1 + vy2) // 2
+
+
+def is_node_in_viewport(node: UiNode, viewport: tuple[int, int]) -> bool:
+    """
+    检查节点完整边界是否已完全滑入当前屏幕视口内，防止误击右侧滑入动画中的屏幕外坐标（如 x=1824）。
+    """
+    if node.bounds is None:
+        return False
+    vw, vh = viewport
+    if vw <= 0 or vh <= 0:
+        return True
+    x1, y1, x2, y2 = node.bounds
+    return 0 <= x1 and x2 <= vw and 0 <= y1 and y2 <= vh
