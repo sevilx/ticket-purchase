@@ -26,6 +26,7 @@ from damai_appium.matcher import (
     get_show_title,
     parse_hierarchy_xml,
 )
+from damai_appium.vision import ocr_recognize_nodes
 
 
 def summarize_hierarchy(xml_str: str) -> dict[str, Any]:
@@ -197,6 +198,14 @@ def run_inspect(serial: str | None = None, output_xml: str | Path | None = None)
         print(f"📄 已保存当前界面 XML 至：{out_path}")
 
     summary = summarize_hierarchy(xml_str)
+    nodes = parse_hierarchy_xml(xml_str)
+    ocr_date_map: dict[int, str] = {}
+    ocr_price_map: dict[int, str] = {}
+    if summary["date_items"] and all(not it["text"] for it in summary["date_items"]):
+        ocr_date_map = ocr_recognize_nodes(driver, get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID))
+    if summary["price_items"] and all(not it["text"] for it in summary["price_items"]):
+        ocr_price_map = ocr_recognize_nodes(driver, get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID))
+
     print("=" * 54)
     print(f"🔎 页面状态识别：{summary['page_state']}（共 {summary['total_nodes']} 个控件节点）")
     if summary["show_title"]:
@@ -209,8 +218,9 @@ def run_inspect(serial: str | None = None, output_xml: str | Path | None = None)
         for item in summary["date_items"]:
             status_tag = "缺货/不可用" if item["unavailable"] else "可选"
             sub = f" | 子树标签='{item['subtree_text']}'" if item["subtree_text"] else ""
+            ocr_s = f" | OCR='{ocr_date_map[item['index']]}'" if item["index"] in ocr_date_map else ""
             print(
-                f"  - index={item['index']} | [{status_tag}] | text='{item['text']}'{sub} | "
+                f"  - index={item['index']} | [{status_tag}] | text='{item['text']}'{sub}{ocr_s} | "
                 f"selected={item['selected']} | bounds={item['bounds']}"
             )
 
@@ -219,8 +229,9 @@ def run_inspect(serial: str | None = None, output_xml: str | Path | None = None)
         for item in summary["price_items"]:
             status_tag = "❌ 缺货登记/售罄" if item["unavailable"] else "✅ 可选"
             sub = f" | 子树标签='{item['subtree_text']}'" if item["subtree_text"] else ""
+            ocr_s = f" | OCR='{ocr_price_map[item['index']]}'" if item["index"] in ocr_price_map else ""
             print(
-                f"  - index={item['index']} | [{status_tag}] | text='{item['text']}'{sub} | "
+                f"  - index={item['index']} | [{status_tag}] | text='{item['text']}'{sub}{ocr_s} | "
                 f"bounds={item['bounds']}"
             )
 

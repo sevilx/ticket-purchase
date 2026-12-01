@@ -28,8 +28,8 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 | `auto_navigate_from_home` / `--auto-search` | 是否从首页自动搜索 | `false`（推荐）：提前手动在手机打开目标演出页最稳最快；`true`：自动按 `keyword` + `city` 从首页搜索进入 |
 | `city` / `--city` | 演出城市 | 必须填大麦页面显示的中文城市名，如 `"深圳"`、`"上海"`、`"广州"` |
 | `date` / `--date` | 演出日期/场次 | 建议 `YYYY-MM-DD` 格式，如 `"2026-12-31"`（自动兼容 `2026.12.31`、`12月31日`） |
-| `date_index` / `--date-index` | 隐藏日期场次索引 | 从 `0` 开始；单场演出填 `null` 自动选中，多场隐藏日期时先跑 `damai-inspect` 确认顺序 |
-| `price` / `--price` | 目标票档价格 | 填中文票档或精确数字（带数字边界，不会把 `1680` 误选成 `680`），如 `"看台680元"`、`"内场1280元"` |
+| `date_index` / `--date-index` | 隐藏日期场次索引 | 从 `0` 开始；单场自动选中，多场隐藏日期时会自动启用**离线局部 OCR** 识别日期（也可通过 `damai-inspect` 确认后手填索引作为加速） |
+| `price` / `--price` | 目标票档价格 | 填中文票档或精确数字（支持**离线局部 OCR** 自动区分「内场980元」与「看台980元」且不误选 `1980`），如 `"看台680元"`、`"内场980元"` |
 | `price_index` / `--price-index` | 票档索引兜底 | 设为 `null` 时会自动跳过「缺货登记」并用底部实时单价 `tv_price` 核验；也可填整数 `0, 1, 2...` |
 | `users` / `--users` | 实名观演人姓名 | 须与大麦 App「常用观演人」中已绑定的实名完全一致，如 `["张三"]` 或 `["张三", "李四"]` |
 | `ticket_count` | 购买张数 | `null` 表示自动等于 `users` 人数（如 1 人即 1 张） |

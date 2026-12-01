@@ -26,6 +26,7 @@ from damai_appium.clock import ServerClock
 from damai_appium.config import TicketConfig
 from damai_appium.device import connect_u2, ensure_damai_foreground
 from damai_appium.matcher import (
+    DEFAULT_PERFORM_CONTAINER_ID,
     DEFAULT_PRICE_CONTAINER_ID,
     PageState,
     UiNode,
@@ -41,6 +42,7 @@ from damai_appium.matcher import (
     get_show_title,
     parse_hierarchy_xml,
 )
+from damai_appium.vision import enrich_container_nodes_with_ocr, ocr_recognize_nodes
 
 
 class RunStatus(str, Enum):
@@ -94,6 +96,7 @@ class DamaiU2Bot:
         debug_dump_path: Path | None = Path("last_failed_page.xml"),
         clock: ServerClock | None = None,
         rng: random.Random | None = None,
+        ocr_engine: Any | None = None,
     ) -> None:
         self.config = config
         self.driver = driver
@@ -105,8 +108,10 @@ class DamaiU2Bot:
         self._debug_dump_path = debug_dump_path
         self._clock = clock
         self._rng = rng or random.Random()
+        self._ocr_engine = ocr_engine
         self._last_xml: str = ""
         self._prelocked_buy_node: UiNode | None = None
+        self._resolved_date_index: int | None = None
         self._resolved_price_index: int | None = None
         self._start_time_triggered: bool = False
 
@@ -628,12 +633,37 @@ class DamaiU2Bot:
         if show_err is not None:
             return show_err
 
-        # 1. 选择场次/日期
+        # 1. 选择场次/日期（XML 文本 -> 记忆/指定索引 -> 单场自动/多场离线视觉 OCR 识别）
         if self.config.date or self.config.date_index is not None:
             date_node = find_best_date_node(nodes, self.config.date) if self.config.date else None
             fallback_reason = ""
+            effective_date_idx = self.config.date_index if self.config.date_index is not None else self._resolved_date_index
+
+            if date_node is None and effective_date_idx is not None:
+                date_node, fallback_reason = find_fallback_date_node(nodes, effective_date_idx)
+
             if date_node is None:
-                date_node, fallback_reason = find_fallback_date_node(nodes, self.config.date_index)
+                perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+                avail_performs = [n for n in perform_items if not n.is_unavailable]
+                if len(avail_performs) >= 2 and self.config.date:
+                    ocr_dates = ocr_recognize_nodes(self._ensure_driver(), avail_performs, engine=self._ocr_engine)
+                    if ocr_dates:
+                        for idx_k, ocr_txt in sorted(ocr_dates.items()):
+                            print(f"  [视觉识别场次] index={idx_k} -> '{ocr_txt}'", flush=True)
+                        enriched = enrich_container_nodes_with_ocr(nodes, ocr_dates, DEFAULT_PERFORM_CONTAINER_ID)
+                        date_node = find_best_date_node(enriched, self.config.date)
+                        if date_node is not None:
+                            self._resolved_date_index = date_node.index
+                            metrics["resolved_date_index"] = date_node.index
+                            fallback_reason = f"通过视觉OCR识别场次：index={date_node.index} ({date_node.text})"
+                        else:
+                            recognized = ", ".join(f"index={k}:'{v}'" for k, v in sorted(ocr_dates.items()))
+                            fallback_reason = (
+                                f"视觉OCR识别到场次（{recognized}），但均未匹配目标日期 '{self.config.date}'。"
+                            )
+                if date_node is None and not fallback_reason:
+                    date_node, fallback_reason = find_fallback_date_node(nodes, None)
+
             if date_node is None:
                 return RunResult(
                     status=RunStatus.SOLD_OUT,
@@ -641,22 +671,28 @@ class DamaiU2Bot:
                     steps=steps,
                     metrics=metrics,
                 )
+
             has_price_items = bool(get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID))
-            skip_redundant_tap = bool(fallback_reason and self.config.date_index is None and has_price_items)
+            skip_redundant_tap = bool(
+                fallback_reason
+                and self.config.date_index is None
+                and self._resolved_date_index is None
+                and has_price_items
+            )
             if not date_node.selected and not skip_redundant_tap:
                 self._click_node(date_node)
                 if self.config.turbo_mode:
-                    # 事件驱动短等票档容器就绪
-                    wait_end = self._mono() + 0.30
-                    for _ in range(15):
-                        self._sleep(0.02)
+                    # 切换多场次后，事件驱动等待票档容器加载完成（最多 1.5s）
+                    wait_end = self._mono() + 1.50
+                    for _ in range(30):
+                        self._sleep(0.05)
                         nodes = self._dump_nodes()
                         if get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID) or self._mono() >= wait_end:
                             break
                 else:
-                    self._sleep(0.35)
+                    self._sleep(0.5)
                     nodes = self._dump_nodes()
-            self._record_step(steps, f"选择场次：{date_node.combined_text or fallback_reason or self.config.date}")
+            self._record_step(steps, f"选择场次：{fallback_reason or date_node.combined_text or self.config.date}")
 
         # 2. 选择票价档位
         price_error, latest_nodes = self._select_price_with_verification(nodes, steps, metrics)
@@ -784,7 +820,7 @@ class DamaiU2Bot:
                     )
                     return None, after_nodes
 
-        # 3. 文本被隐藏且无有效索引时，跳过缺货档位逐个探测底部 tv_price
+        # 3. 文本被隐藏且无有效索引时：先尝试局部离线 OCR（可精准区分“内场980元”与“看台980元”），再回落到 tv_price 逐档试探
         if target_amount is not None:
             all_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
             available_items = [n for n in all_items if not n.is_unavailable]
@@ -799,8 +835,29 @@ class DamaiU2Bot:
                     nodes,
                 )
 
-            probed_prices: list[str] = []
             prev_price = get_selected_bottom_price(nodes)
+            ocr_prices = ocr_recognize_nodes(self._ensure_driver(), available_items, engine=self._ocr_engine)
+            if ocr_prices:
+                for idx_k, ocr_txt in sorted(ocr_prices.items()):
+                    print(f"  [视觉识别票档] index={idx_k} -> '{ocr_txt}'", flush=True)
+                enriched_nodes = enrich_container_nodes_with_ocr(nodes, ocr_prices, DEFAULT_PRICE_CONTAINER_ID)
+                ocr_matched = find_best_price_node(enriched_nodes, target_price=self.config.price, price_index=None)
+                if ocr_matched is not None:
+                    self._click_node(ocr_matched)
+                    after_nodes, bottom_price = self._wait_after_price_tap(prev_price, target_amount)
+                    if bottom_price is None or bottom_price <= 0 or abs(bottom_price - target_amount) <= 0.01:
+                        self._resolved_price_index = ocr_matched.index
+                        metrics["resolved_price_index"] = ocr_matched.index
+                        price_note = f"¥{bottom_price:g}" if bottom_price else self.config.price
+                        self._record_step(
+                            steps,
+                            f"通过视觉OCR与底部单价确认命中目标票档：{ocr_matched.text} (index={ocr_matched.index}, {price_note})",
+                        )
+                        return None, after_nodes
+                    prev_price = bottom_price
+                    nodes = after_nodes
+
+            probed_prices: list[str] = []
             latest_nodes = nodes
             for item in available_items:
                 self._click_node(item)

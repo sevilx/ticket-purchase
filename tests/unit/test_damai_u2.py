@@ -1571,3 +1571,146 @@ def test_home_navigation_switches_from_mine_and_prefers_city_match():
     # 必须点击深圳站(475, 575)，而非上海站(475, 375)
     assert (475, 575) in drv.clicks
     assert (475, 375) not in drv.clicks
+
+
+# ---------------------------------------------------------------------------
+# 10. 系统状态栏防误判与离线局部 OCR（多场次日期 + 同价分区票档）测试
+# ---------------------------------------------------------------------------
+
+
+def test_systemui_notifications_do_not_hijack_page_state():
+    sku_with_alipay_notif_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.systemui"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[0,0][1216,135]">
+        <node index="0" text="支付宝支付成功通知" content-desc="支付宝通知：" resource-id=""
+              class="android.widget.TextView" package="com.android.systemui"
+              clickable="false" selected="false" checked="false" enabled="true" bounds="[200,30][500,100]" />
+      </node>
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]" />
+      </node>
+    </hierarchy>
+    """
+    nodes = parse_hierarchy_xml(sku_with_alipay_notif_xml)
+    assert detect_page_state(nodes) == PageState.SKU_SELECT_PAGE
+
+
+def test_ocr_recognizes_multi_date_and_distinguishes_infield_vs_stand_price():
+    from PIL import Image
+    from damai_appium import vision
+
+    multi_date_hidden_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·2026-2027周传雄巡回演唱会-深圳站" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,773][1142,1173]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,773][1142,973]" />
+        <node index="1" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,973][1142,1173]" />
+      </node>
+    </hierarchy>
+    """
+    multi_date_with_prices_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·2026-2027周传雄巡回演唱会-深圳站" resource-id="cn.damai:id/tv_title"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,335][1181,481]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,773][1142,1173]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,773][1142,973]" />
+        <node index="1" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,973][1142,1173]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false" checked="false"
+            enabled="true" bounds="[74,1240][1000,1640]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,1240][500,1440]" />
+        <node index="1" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[520,1240][960,1440]" />
+      </node>
+      <node index="3" text="980" resource-id="cn.damai:id/tv_price" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[100,2438][180,2522]" />
+      <node index="4" text="" resource-id="cn.damai:id/btn_buy_view" class="android.widget.LinearLayout"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+
+    class FakeOcrEngine:
+        def __call__(self, arr):
+            h, w = arr.shape[:2]
+            # 场次区联合框高 ~408 (y: 769..1177)；票档区联合框高 ~208 (y: 1236..1444)
+            if h > 300:
+                return (
+                    [
+                        [[[100, 80], [500, 80], [500, 120], [100, 120]], "2026-12-31 周四 21:00", 0.99],
+                        [[[100, 280], [500, 280], [500, 320], [100, 320]], "2027-01-01 周五 19:30", 0.99],
+                    ],
+                    None,
+                )
+            return (
+                [
+                    [[[50, 80], [300, 80], [300, 120], [50, 120]], "看台980元", 0.99],
+                    [[[500, 80], [800, 80], [800, 120], [500, 120]], "内场980元", 0.99],
+                ],
+                None,
+            )
+
+    class OcrDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([multi_date_hidden_xml])
+            self.step = 0
+
+        def screenshot(self):
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+        def dump_hierarchy(self) -> str:
+            if (949, 2479) in self.clicks:
+                return ORDER_CONFIRM_XML
+            if (608, 873) in self.clicks:
+                return multi_date_with_prices_xml
+            return multi_date_hidden_xml
+
+    cfg = TicketConfig(
+        keyword="周传雄",
+        city="深圳",
+        date="2026-12-31",
+        price="内场980元",
+        users=["Attendee1"],
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+    )
+    drv = OcrDriver()
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None, ocr_engine=FakeOcrEngine())
+    res = bot.run()
+
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert res.metrics["resolved_date_index"] == 0
+    assert res.metrics["resolved_price_index"] == 1
+    # 必须点击“2026-12-31”(608, 873) 与“内场980元”(740, 1340)，绝不误点“看台980元”(287, 1340)
+    assert (608, 873) in drv.clicks
+    assert (740, 1340) in drv.clicks
+    assert (287, 1340) not in drv.clicks
+
+
+def test_vision_ocr_fallback_when_engine_unavailable(monkeypatch):
+    from damai_appium import vision
+
+    monkeypatch.setattr(vision, "_OCR_ENGINE", None)
+    monkeypatch.setattr(vision, "_OCR_INIT_FAILED", True)
+    assert vision.get_ocr_engine() is None
+    nodes = get_container_clickable_items(parse_hierarchy_xml(SKU_PAGE_XML), DEFAULT_PRICE_CONTAINER_ID)
+    assert vision.ocr_recognize_nodes(FakeU2Driver([SKU_PAGE_XML]), nodes) == {}

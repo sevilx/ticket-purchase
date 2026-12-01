@@ -18,18 +18,19 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
 3. **Hot-Coordinate Pre-Lock & Event-Driven Execution**:
    - Pre-locks the purchase button coordinates before a scheduled drop for zero-`dump_hierarchy` first-tap latency.
    - Uses compressed XML hierarchy dumps (`compressed=True, pretty=False`) and 20 ms event-driven polling.
-4. **Adaptive Hidden-Text Price Probing & Misbuy Guard**:
-   - Automatically skips nested out-of-stock cards, probes live `cn.damai:id/tv_price` values, remembers the matched index across retries, and aborts if an explicit `price_index` mismatches your target price.
+4. **Offline Cropped OCR + Live `tv_price` Guard (`rapidocr-onnxruntime`)**:
+   - Modern Damai mobile builds hide accessibility text on session/tier cards while keeping nested out-of-stock tags and live bottom unit prices (`cn.damai:id/tv_price`).
+   - Performs a single fast offline OCR pass on cropped session/tier regions to distinguish multiple hidden-text dates (e.g., `2026-12-31` vs `2027-01-01`) and same-price tiers across zones (e.g., Infield vs Stand `980`), verified by live `tv_price` and automatic fallback probing.
 5. **Wrong-Show Guard & Auto-Search (`--artist` / `--auto-search`)**:
    - Verifies the live show title against your target artist/keyword before picking tickets to prevent buying the wrong show, or searches from the Damai home screen automatically when `--auto-search` is enabled.
 6. **Congestion Dialog Breakout**:
    - Dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
-6. **Online Seat Selection Handoff**:
+7. **Online Seat Selection Handoff**:
    - Alerts you when an online seat map appears and automatically resumes attendee selection and submission right after you confirm your seats.
-7. **Restock Watch Mode (`--watch`)**:
+8. **Restock Watch Mode (`--watch`)**:
    - Refreshes SKU availability with jittered intervals (`0.75x–1.25x`) and grabs dropped tickets as soon as stock returns.
-8. **USB Auto-Priority**:
-   - Automatically prefers a single connected USB device even when wireless ADB debugging is also present.
+9. **USB Auto-Priority & Status-Bar Isolation**:
+   - Automatically prefers a single connected USB device even when wireless ADB debugging is also present, and ignores `com.android.systemui` status-bar notification text so alerts never hijack page state detection.
 
 ---
 

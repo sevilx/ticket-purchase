@@ -61,6 +61,7 @@ class UiNode:
     parent_resource_id: str = ""
     direct_parent_resource_id: str = ""
     subtree_text: str = ""
+    package: str = ""
 
     @property
     def combined_text(self) -> str:
@@ -81,6 +82,11 @@ class UiNode:
         """判断控件自身或子树文本是否包含缺货/售罄标记（如子树中的 '缺货登记'）。"""
         txt = f"{self.combined_text} {self.subtree_text}".strip()
         return any(kw in txt for kw in UNAVAILABLE_KEYWORDS)
+
+
+def _is_system_ui(node: UiNode) -> bool:
+    """判断节点是否属于 Android 系统状态栏/通知栏（防止推送通知文本干扰页面识别）。"""
+    return node.package == "com.android.systemui"
 
 
 def _parse_bool(val: str | None) -> bool:
@@ -145,6 +151,7 @@ def parse_hierarchy_xml(xml_str: str) -> list[UiNode]:
                     parent_resource_id=nearest_ancestor_rid,
                     direct_parent_resource_id=direct_parent_rid,
                     subtree_text="",
+                    package=elem.attrib.get("package", "") or "",
                 )
             )
 
@@ -168,6 +175,7 @@ def parse_hierarchy_xml(xml_str: str) -> list[UiNode]:
                 parent_resource_id=placeholder.parent_resource_id,
                 direct_parent_resource_id=placeholder.direct_parent_resource_id,
                 subtree_text=" ".join(collected_parts),
+                package=placeholder.package,
             )
 
         return collected_parts
@@ -290,8 +298,15 @@ def find_best_date_node(nodes: list[UiNode], target_date: str) -> UiNode | None:
 
     best_score = -1
     best_node: UiNode | None = None
+    has_perform_container = any(n.resource_id == DEFAULT_PERFORM_CONTAINER_ID for n in nodes)
 
     for node in nodes:
+        if _is_system_ui(node):
+            continue
+        if node.resource_id in ("cn.damai:id/tv_title", "cn.damai:id/tv_desc", "cn.damai:id/tv_price"):
+            continue
+        if has_perform_container and node.parent_resource_id != DEFAULT_PERFORM_CONTAINER_ID:
+            continue
         txt = node.combined_text
         if not txt or node.bounds is None or not node.enabled:
             continue
@@ -382,9 +397,21 @@ def find_best_price_node(
 
     best_score = -1
     best_node: UiNode | None = None
+    has_price_container = any(n.resource_id == price_container_id for n in nodes)
 
     if cleaned_target:
         for node in nodes:
+            if _is_system_ui(node):
+                continue
+            if node.resource_id in (
+                "cn.damai:id/tv_price",
+                "cn.damai:id/tv_title",
+                "cn.damai:id/tv_desc",
+                "cn.damai:id/tv_sku_price_prefix",
+            ):
+                continue
+            if has_price_container and node.parent_resource_id != price_container_id:
+                continue
             txt = node.combined_text
             if not txt or node.bounds is None or not node.enabled:
                 continue
@@ -438,8 +465,9 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
     if not nodes:
         return PageState.UNKNOWN
 
-    all_texts = " | ".join(n.combined_text for n in nodes if n.combined_text)
-    all_ids = {n.resource_id for n in nodes if n.resource_id}
+    app_nodes = [n for n in nodes if not _is_system_ui(n)]
+    all_texts = " | ".join(n.combined_text for n in app_nodes if n.combined_text)
+    all_ids = {n.resource_id for n in app_nodes if n.resource_id}
 
     # 1. 付款收银台或已锁单待付款页（必须第一时间识别并停手交由人工付款）
     payment_markers = (
@@ -536,6 +564,8 @@ def extract_visible_texts(nodes: list[UiNode], limit: int = 25) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
     for n in nodes:
+        if _is_system_ui(n):
+            continue
         txt = n.combined_text.strip()
         if txt and txt not in seen:
             seen.add(txt)
