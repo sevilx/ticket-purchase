@@ -12,11 +12,13 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
 ## Key Highlights
 
 1. **Mobile-Only & Zero Appium**: Pure Python `uiautomator2` + bundled `adb` via `adbutils`. No Node.js, no Appium server, no emulator required. Cross-platform on **Windows, macOS, and Linux**.
-2. **Damai Official MTOP Millisecond Clock Sync (`damai-clock`)**:
+2. **Damai Official MTOP Millisecond Clock Sync & Phone Drift Guard (`damai-clock`)**:
    - Measures clock offset against `https://mtop.damai.cn/gw/mtop.common.getTimestamp/` using Keep-Alive HTTP reuse and Min-RTT filtering.
+   - Probes USB ADB one-way dispatch latency and phone clock (`$EPOCHREALTIME`) before a drop: warns immediately if the phone clock drifts `>150 ms` from Damai servers, and auto-tunes `lead_time_ms` using measured RTT/2 + ADB latency unless `--lead-ms` is explicitly locked.
    - Re-syncs ~15 seconds before drop time and spins tightly on `time.perf_counter()` during the final 60 ms to fire at `target_time - lead_time_ms`.
-3. **Dual Ultra-Fast Modes (`--blind-turbo` & `--preset-users`) + Persistent `cmd input tap` Multi-Ticket Combo Execution**:
+3. **Dual Ultra-Fast Modes (`--blind-turbo` & `--preset-users`), Event-Driven `logcat` Wakeups & Persistent `cmd input tap` Combo Execution**:
    - **Pre-Locked Drop + Persistent ADB Shell (`AdbFastTapper`) + Pre-Drop Keepalive**: Probes and uses JVM-free `cmd input tap` / `cmd input keyevent` (`~25 ms` native dispatch) over a pre-warmed persistent ADB shell stream (with `5s / 2s` pre-drop keepalive and 1-time transient disconnect auto-reconnect) to fire non-blocking atomic ordered tap sequences — including multi-ticket smart quantity deltas (`[tier -> + × N -> confirm]`, or single-tap `[confirm]` if Damai's strategy pre-filled your quantity and price).
+   - **Zero-Polling `logcat` Activity Wakeup (`activity_watcher.py`)**: Streams Android `-b events` (`wm_create_activity`, `wm_on_resume_called`, `wm_activity_launch_time`) and `-b system` (`START`, `Displayed`) to wake immediately on `NcovSkuActivity`, `DmOrderActivity`, and `AlipayGphone` transitions without competing with Damai's UI thread — always validating with 1 live XML check before confirming order actions and gracefully falling back to XML polling if unavailable.
    - **Half-Screen Slide-In Early Tap + Zero-Sleep Polling + Auto Scroll-to-Top**: Filters out system status bar bounds (`[0, 0, vw, 135]`) during activity transitions and triggers as soon as `>= 50%` of the target card enters the viewport (`get_visible_tap_point`), skipping fixed polling sleeps under live `turbo_mode`, and auto-scrolling multi-session tours (`4–6+` dates) back to the top when earlier dates are scrolled off-screen.
    - **First-Frame Order Commit + `0.18s` In-Place Fold Recovery**: Under `--blind-turbo --preset-users`, fires submit on the very first order confirmation frame, while `0.18s` in-place fold recovery protects against delayed ScrollView shifts and prints granular latency breakdowns (`wait_sku_ms + perform_to_price_ms + price_to_confirm_ms`).
    - **Tunable Anti-Risk Pacing**: Defaults to `50–85 ms` (`min_tap_interval_ms`) in standard turbo and `35–65 ms` (`blind_tap_interval_ms`) in `--blind-turbo`, with `±4–5 px` humanize jitter (customizable via `--tap-ms`).
@@ -25,8 +27,9 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
    - When uncalibrated, runs a fast single-frame cropped offline OCR pass to distinguish multiple hidden-text dates and same-price tiers across zones (e.g., Infield vs Stand `980`), with optional `--strict-price` live `cn.damai:id/tv_price` readback verification.
 5. **Wrong-Show Guard, Auto-Search & Home-Page Misclick Protection (`--artist` / `--auto-search`)**:
    - Verifies the live show title against your target artist/keyword before picking tickets, stops safely if left on the Damai home/mine tab without `--auto-search` (preventing accidental taps on the home city selector), or searches automatically when `--auto-search` is enabled.
-6. **Congestion Dialog Breakout**:
-   - Dismisses high-traffic `"crowded / try again"` dialogs during checkout and immediately retries submission within `congestion_retry_seconds`.
+6. **Congestion Breakout, Toast Backoff Retry & Checkout Guards**:
+   - Dismisses high-traffic `"crowded / try again"` and theme notice dialogs (`damai_theme_dialog_confirm_btn`, `"确认并知悉"`, `"继续尝试"`), and executes smart `350–500 ms` backoff submit retries when Damai shows transient Toast rate limits (e.g., `F-10012` / `"同一时间下单人数过多"`) while immediately stopping on sold-out or missing-attendee hard errors.
+   - Prevents false payment detection on checkout pages listing `"支付宝支付 / 选择支付方式"` when a submit button is present, inspects row-level attendee `CheckBox` state (`find_attendee_checkbox_state`) to avoid unchecking pre-selected attendees, and stops immediately when switching into real `AlipayGphone` / WeChat payment screens.
 7. **Online Seat Selection Handoff**:
    - Alerts you when an online seat map appears and automatically resumes attendee selection and submission right after you confirm your seats.
 8. **Restock Watch Mode (`--watch`)**:
@@ -166,6 +169,7 @@ ticket-purchase/
 ├── pyproject.toml             # PEP 621 & uv project configuration
 ├── damai_appium/              # Android uiautomator2 Turbo Engine
 │   ├── clock.py               # Damai MTOP millisecond clock sync & precision spin wait
+│   ├── activity_watcher.py    # Zero-polling logcat (-b events/-b system) activity & first-frame watcher
 │   ├── calibration.py         # Offline index/coordinate pre-calibration store (0 ms OCR)
 │   ├── vision.py              # Cropped offline RapidOCR recognition for hidden SKU cards
 │   ├── alert.py               # Non-blocking sound alerts (payment, captcha, seat map)

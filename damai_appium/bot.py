@@ -21,6 +21,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+from damai_appium.activity_watcher import ActivityWatcher
 from damai_appium.alert import play_captcha_alert, play_payment_alert, play_seat_alert
 from damai_appium.calibration import (
     DEFAULT_CALIBRATION_PATH,
@@ -32,16 +33,19 @@ from damai_appium.calibration import (
 )
 from damai_appium.clock import ServerClock
 from damai_appium.config import TicketConfig
-from damai_appium.device import connect_u2, ensure_damai_foreground
+from damai_appium.device import connect_u2, ensure_damai_foreground, probe_device_timing
 from damai_appium.matcher import (
     DEFAULT_PERFORM_CONTAINER_ID,
     DEFAULT_PRICE_CONTAINER_ID,
+    SUBMIT_HARD_STOP_ERROR_MARKERS,
+    SUBMIT_HARD_STOP_SOLD_OUT_MARKERS,
     PageState,
     UiNode,
     detect_page_state,
     extract_price_amount,
     extract_visible_texts,
     fast_dump_hierarchy,
+    find_attendee_checkbox_state,
     find_best_date_node,
     find_best_price_node,
     find_fallback_date_node,
@@ -115,6 +119,8 @@ class DamaiU2Bot:
         clock: ServerClock | None = None,
         rng: random.Random | None = None,
         ocr_engine: Any | None = None,
+        activity_watcher: Any | None = None,
+        timing_probe_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.config = config
         self.driver = driver
@@ -127,6 +133,9 @@ class DamaiU2Bot:
         self._clock = clock
         self._rng = rng or random.Random()
         self._ocr_engine = ocr_engine
+        self._activity_watcher = activity_watcher
+        self._timing_probe_fn = timing_probe_fn
+        self._watcher_owned = activity_watcher is None
         self._last_xml: str = ""
         self._cached_initial_xml: str = ""
         self._last_tap_mono: float | None = None
@@ -141,6 +150,51 @@ class DamaiU2Bot:
         self._standby_target_date_xy: tuple[int, int] | None = None
         self._standby_alt_date_xy: tuple[int, int] | None = None
         self._standby_refreshed_nodes: list[UiNode] | None = None
+        self._sku_confirm_sent_mono: float | None = None
+
+    def _ensure_activity_watcher(self) -> Any | None:
+        """在真机极速模式（或测试注入）下启动常驻 logcat 事件监听器，失败静默降级。"""
+        if self._activity_watcher is not None:
+            if not getattr(self._activity_watcher, "running", False) and hasattr(self._activity_watcher, "start"):
+                try:
+                    self._activity_watcher.start()
+                except Exception:
+                    return None
+            return self._activity_watcher if getattr(self._activity_watcher, "running", True) else None
+
+        if not self.config.turbo_mode or self._sleep is not time.sleep:
+            return None
+        serial = self._get_device_serial()
+        if not serial:
+            return None
+        watcher = ActivityWatcher(serial)
+        if watcher.start():
+            self._activity_watcher = watcher
+            self._watcher_owned = True
+            return watcher
+        return None
+
+    def _get_device_serial(self) -> str | None:
+        """提取当前关联设备序列号（优先已连接 driver，其次配置项）。"""
+        drv = self.driver
+        if drv is not None:
+            serial = getattr(drv, "_damai_device_serial", None)
+            if serial:
+                return str(serial)
+        if self.config.device_serial:
+            return self.config.device_serial
+        return None
+
+    def _close_activity_watcher(self) -> None:
+        """安全停止本机器人自建的 logcat 监听器，绝不残留僵尸 adb 进程。"""
+        watcher = self._activity_watcher
+        if watcher is not None and self._watcher_owned and hasattr(watcher, "stop"):
+            try:
+                watcher.stop()
+            except Exception:
+                pass
+        if self._watcher_owned:
+            self._activity_watcher = None
 
     def _record_step(self, steps: list[str], message: str) -> None:
         """记录执行步骤并实时打印到控制台。"""
@@ -432,18 +486,23 @@ class DamaiU2Bot:
         if state == PageState.NOTICE_DIALOG:
             btn = self._find_first_node(
                 nodes,
-                texts=("我知道了", "知道了", "同意并继续", "我已阅读"),
+                resource_ids=("cn.damai:id/damai_theme_dialog_confirm_btn",),
+                texts=("我知道了", "知道了", "同意并继续", "我已阅读", "确认并知悉"),
             )
             if btn is not None and self._click_node(btn):
-                self._record_step(steps, f"关闭提示弹窗：{btn.combined_text}")
+                self._record_step(steps, f"关闭提示弹窗：{btn.combined_text or btn.resource_id}")
                 self._sleep(0.1 if self.config.turbo_mode else 0.3)
                 return True
 
-        # 兼容极简未命中完整关键词但明确弹出“我知道了”按钮的提示框
+        # 兼容极简未命中完整关键词但明确弹出“我知道了/确认并知悉”或主题弹窗确认按钮的提示框
         if state == PageState.UNKNOWN:
-            notice_btn = self._find_first_node(nodes, texts=("我知道了", "知道了", "同意并继续", "我已阅读"))
+            notice_btn = self._find_first_node(
+                nodes,
+                resource_ids=("cn.damai:id/damai_theme_dialog_confirm_btn",),
+                texts=("我知道了", "知道了", "同意并继续", "我已阅读", "确认并知悉", "继续尝试"),
+            )
             if notice_btn is not None and self._click_node(notice_btn):
-                self._record_step(steps, f"关闭提示弹窗：{notice_btn.combined_text}")
+                self._record_step(steps, f"关闭提示弹窗：{notice_btn.combined_text or notice_btn.resource_id}")
                 self._sleep(0.1 if self.config.turbo_mode else 0.3)
                 return True
 
@@ -749,9 +808,12 @@ class DamaiU2Bot:
         if sent:
             self._record_step(steps, "[选票页守点] 已预切最近任务触发 onPause，等待零点瞬回")
 
-    def _return_from_recents_to_damai(self, steps: list[str]) -> None:
-        """从最近任务单发 BACK（未弹回则自动 app_start 拉回前台），触发大麦 onResume() 原地刷新。"""
+    def _return_from_recents_to_damai(self, steps: list[str], metrics: dict[str, Any] | None = None) -> None:
+        """从最近任务单发 BACK（优先使用 logcat 零轮询监听 resumed 瞬时唤醒），触发大麦 onResume() 原地刷新。"""
         drv = self._ensure_driver()
+        watcher = self._ensure_activity_watcher()
+        watch_since = watcher.now() if watcher is not None else None
+
         tapper = getattr(drv, "_damai_fast_tapper", None)
         sent = False
         if tapper is not None and hasattr(tapper, "keyevent"):
@@ -763,17 +825,33 @@ class DamaiU2Bot:
             except Exception:
                 pass
 
-        is_live = self._sleep is time.sleep
-        check_rounds = 6 if is_live else 2
         returned = False
-        for _ in range(check_rounds):
-            if is_live:
-                self._sleep(0.045)
-            xml_str = fast_dump_hierarchy(drv)
-            self._last_xml = xml_str
-            if f'package="{self.config.package_name}"' in xml_str:
-                returned = True
-                break
+        if watcher is not None:
+            ev = watcher.wait_for(
+                ("NcovSkuActivity", "cn.damai"),
+                kinds=("resumed",),
+                timeout=0.35,
+                since=watch_since,
+            )
+            if ev is not None:
+                if metrics is not None:
+                    metrics["logcat_wakes"] = int(metrics.get("logcat_wakes", 0)) + 1
+                xml_str = fast_dump_hierarchy(drv)
+                self._last_xml = xml_str
+                if f'package="{self.config.package_name}"' in xml_str:
+                    returned = True
+
+        if not returned:
+            is_live = self._sleep is time.sleep
+            check_rounds = 6 if is_live else 2
+            for _ in range(check_rounds):
+                if is_live:
+                    self._sleep(0.045)
+                xml_str = fast_dump_hierarchy(drv)
+                self._last_xml = xml_str
+                if f'package="{self.config.package_name}"' in xml_str:
+                    returned = True
+                    break
         if not returned and hasattr(drv, "app_start"):
             try:
                 drv.app_start(self.config.package_name, stop=False)
@@ -800,6 +878,7 @@ class DamaiU2Bot:
 
         if self.config.sync_server_time:
             clock = self._clock or ServerClock(time_fn=self._time, mono_fn=self._mono, sleep_fn=self._sleep)
+            sync_res = None
             try:
                 sync_res = clock.sync(samples=6, warmup=1)
                 if metrics is not None:
@@ -808,10 +887,51 @@ class DamaiU2Bot:
                 self._record_step(
                     step_list,
                     f"已对齐{sync_res.source}：本机偏移 {sync_res.offset_ms:+.1f}ms | "
-                    f"最小RTT {sync_res.min_rtt_ms:.1f}ms | 提前量 {self.config.lead_time_ms}ms",
+                    f"最小RTT {sync_res.min_rtt_ms:.1f}ms | 基础提前量 {self.config.lead_time_ms}ms",
                 )
             except Exception as exc:
                 self._record_step(step_list, f"服务器对时失败（降级为本地时钟）：{exc}")
+
+            # 实测 ADB 通道单程延迟与手机时钟偏差；未手传 --lead-ms 时自动微调提前量
+            effective_lead_ms = self.config.lead_time_ms
+            serial = self._get_device_serial()
+            if serial or self._timing_probe_fn is not None:
+                try:
+                    timing = (
+                        self._timing_probe_fn(serial or "")
+                        if self._timing_probe_fn is not None
+                        else probe_device_timing(serial)  # type: ignore[arg-type]
+                    )
+                except Exception:
+                    timing = None
+                if timing is not None:
+                    if metrics is not None:
+                        metrics["adb_rtt_ms"] = timing.min_rtt_ms
+                        metrics["adb_oneway_ms"] = timing.oneway_ms
+                    if not self.config.lead_time_explicit and sync_res is not None:
+                        tuned = int(max(40, min(200, round(sync_res.min_rtt_ms / 2.0 + timing.oneway_ms + 40.0))))
+                        effective_lead_ms = tuned
+                        if metrics is not None:
+                            metrics["effective_lead_ms"] = effective_lead_ms
+                        self._record_step(
+                            step_list,
+                            f"ADB单程 {timing.oneway_ms:.1f}ms（最小RTT {timing.min_rtt_ms:.1f}ms），自动微调提前量为 {effective_lead_ms}ms",
+                        )
+                    else:
+                        self._record_step(
+                            step_list,
+                            f"ADB单程 {timing.oneway_ms:.1f}ms（已手传 --lead-ms={effective_lead_ms}ms，保持设定不变）",
+                        )
+                    if timing.phone_offset_vs_local_ms is not None and sync_res is not None:
+                        phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - sync_res.offset_ms, 1)
+                        if metrics is not None:
+                            metrics["phone_clock_drift_ms"] = phone_vs_server_ms
+                        if abs(phone_vs_server_ms) > 150.0:
+                            warn_msg = (
+                                f"⚠️ 手机与大麦服务器时钟偏差 {phone_vs_server_ms:+.1f}ms（>150ms），已强制按服务器校时放行"
+                            )
+                            print(f"  {warn_msg}", flush=True)
+                            self._record_step(step_list, warn_msg)
 
             prewarms: list[tuple[float, Callable[[], None]]] = [
                 (5.0, lambda: self._prewarm_before_drop(clock)),
@@ -821,7 +941,7 @@ class DamaiU2Bot:
             try:
                 clock.wait_until(
                     target_dt,
-                    lead_time_ms=self.config.lead_time_ms,
+                    lead_time_ms=effective_lead_ms,
                     on_tick=lambda rem: print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True),
                     prewarm_callbacks=prewarms,
                     pre_trigger_ms=300.0 if use_recents_pre else 0.0,
@@ -830,12 +950,12 @@ class DamaiU2Bot:
             except TypeError:
                 clock.wait_until(
                     target_dt,
-                    lead_time_ms=self.config.lead_time_ms,
+                    lead_time_ms=effective_lead_ms,
                     on_tick=lambda rem: print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True),
                 )
             self._cached_initial_xml = ""
             self._start_time_triggered = True
-            print(f"⚡ 准点触发（已提前 {self.config.lead_time_ms}ms 抢跑）！", flush=True)
+            print(f"⚡ 准点触发（已提前 {effective_lead_ms}ms 抢跑）！", flush=True)
             return
 
         # 未开启服务器对时时的本地高精度等待（同步支持 5s/2s 保活与 -300ms 预切最近任务）
@@ -986,12 +1106,12 @@ class DamaiU2Bot:
 
         # 触发 onResume() 热刷新：若 -300ms 已预切到最近任务则准点直接 BACK 瞬回；否则现场快速切出再切回一次
         if self._standby_recents_pre_switched:
-            self._return_from_recents_to_damai(steps)
+            self._return_from_recents_to_damai(steps, metrics)
         else:
             self._trigger_recents_pause(steps)
             if self._standby_recents_pre_switched:
                 self._sleep(0.22 if self._sleep is time.sleep else 0.05)
-                self._return_from_recents_to_damai(steps)
+                self._return_from_recents_to_damai(steps, metrics)
             elif self._standby_alt_date_xy is not None and self._standby_target_date_xy is not None:
                 self._tap_combo_xy([self._standby_alt_date_xy, self._standby_target_date_xy])
                 self._record_step(
@@ -1127,21 +1247,38 @@ class DamaiU2Bot:
                     if self._last_xml and not self._cached_initial_xml:
                         self._cached_initial_xml = self._last_xml
 
-        # 若已预锁定或有校准坐标，在定时到达后零 dump 延迟瞬击一次
+        # 若已预锁定或有校准坐标，在定时到达后零 dump 延迟瞬击一次（接入 logcat 零轮询唤醒）
         hot_xy = (
             self._prelocked_buy_node.center
             if self._prelocked_buy_node is not None
             else (self._cal_profile.buy_xy if self.config.blind_turbo and self._cal_profile else None)
         )
         if hot_xy is not None and self.config.start_time and not self._standby_armed_on_sku:
+            watcher = self._ensure_activity_watcher()
+            watch_since = watcher.now() if watcher is not None else None
             self._tap_calibrated_xy(hot_xy)
             self._record_step(steps, f"零点瞬击预锁定热区：{hot_xy}")
             self._recorded_cal["buy_xy"] = hot_xy
             self._prelocked_buy_node = None
+            if watcher is not None:
+                ev = watcher.wait_for(
+                    ("NcovSkuActivity", "DmOrderActivity"),
+                    kinds=("displayed", "resumed"),
+                    timeout=0.35,
+                    since=watch_since,
+                )
+                if ev is not None:
+                    metrics["logcat_wakes"] = int(metrics.get("logcat_wakes", 0)) + 1
+                    quick_nodes = self._dump_nodes()
+                    if detect_page_state(quick_nodes) in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
+                        self._cached_initial_xml = self._last_xml
+                        metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                        return None
             for _ in range(5):
                 self._sleep(0.05)
                 quick_nodes = self._dump_nodes()
                 if detect_page_state(quick_nodes) in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
+                    self._cached_initial_xml = self._last_xml
                     metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
                     return None
 
@@ -1341,6 +1478,8 @@ class DamaiU2Bot:
             )
         )
         if cur_qty >= wanted_qty and preset_price_ok and need_plus == 0:
+            watcher = self._ensure_activity_watcher()
+            self._sku_confirm_sent_mono = watcher.now() if watcher is not None else self._mono()
             self._tap_combo_xy([confirm_xy])
             t_done = self._mono()
             metrics["price_to_confirm_ms"] = round((t_done - t_price_ready) * 1000.0, 1)
@@ -1379,6 +1518,8 @@ class DamaiU2Bot:
             tap_points.extend([plus_xy] * need_plus)
         tap_points.append(confirm_xy)
 
+        watcher = self._ensure_activity_watcher()
+        self._sku_confirm_sent_mono = watcher.now() if watcher is not None else self._mono()
         self._tap_combo_xy(tap_points)
         t_combo_done = self._mono()
         metrics["price_to_confirm_ms"] = round((t_combo_done - t_price_ready) * 1000.0, 1)
@@ -1414,8 +1555,10 @@ class DamaiU2Bot:
             nodes = self._standby_refreshed_nodes
             self._standby_refreshed_nodes = None
         else:
+            first_probe = True
             while self._time() < deadline:
-                nodes = self._dump_nodes()
+                nodes = self._dump_nodes(use_cached=first_probe)
+                first_probe = False
                 state = self._guard_manual_intervention(nodes, steps, metrics)
                 if state == PageState.PAYMENT_PAGE:
                     play_payment_alert(self.config.sound_alert)
@@ -1677,6 +1820,8 @@ class DamaiU2Bot:
             )
         if confirm_btn.center is not None:
             self._recorded_cal["confirm_xy"] = confirm_btn.center
+        watcher = self._ensure_activity_watcher()
+        self._sku_confirm_sent_mono = watcher.now() if watcher is not None else self._mono()
         self._click_node(confirm_btn)
         t_confirm_done = self._mono()
         metrics["price_to_confirm_ms"] = round((t_confirm_done - t_price_ready) * 1000.0, 1)
@@ -1986,9 +2131,20 @@ class DamaiU2Bot:
         steps: list[str],
         metrics: dict[str, Any],
     ) -> RunResult:
-        """在确认订单页勾选观演人，提交订单并启用拥堵弹窗持续突围保护。"""
+        """在确认订单页勾选观演人，提交订单并启用拥堵弹窗与纯 Toast 限流持续突围保护。"""
         t_start = self._mono()
         drv = self._ensure_driver()
+        watcher = self._ensure_activity_watcher()
+        if watcher is not None and self._sku_confirm_sent_mono is not None:
+            ev = watcher.wait_for(
+                ("DmOrderActivity", "AlipayGphone"),
+                kinds=("displayed", "resumed"),
+                timeout=0.22,
+                since=self._sku_confirm_sent_mono,
+            )
+            if ev is not None:
+                metrics["logcat_wakes"] = int(metrics.get("logcat_wakes", 0)) + 1
+
         deadline = self._time() + max(self.config.step_timeout * 2, 4.0)
         nodes: list[UiNode] = []
         is_live = self._sleep is time.sleep
@@ -2081,13 +2237,21 @@ class DamaiU2Bot:
                         steps=steps,
                         metrics=metrics,
                     )
+                is_checked, click_target = find_attendee_checkbox_state(nodes, user_node)
                 if user_node.center is not None and "user_xy" not in self._recorded_cal:
-                    self._recorded_cal["user_xy"] = user_node.center
-                if not user_node.checked and not user_node.selected:
-                    self._click_node(user_node)
+                    self._recorded_cal["user_xy"] = (
+                        click_target.center
+                        if click_target is not None and click_target.center is not None
+                        else user_node.center
+                    )
+                if is_checked:
+                    self._record_step(steps, f"观演人已预选跳过（防反选）：{user_name}")
+                else:
+                    target = click_target or user_node
+                    self._click_node(target)
                     if not self.config.turbo_mode:
                         self._sleep(0.15)
-                self._record_step(steps, f"勾选观演人：{user_name}")
+                    self._record_step(steps, f"勾选观演人：{user_name}")
 
         # 记录提交按钮坐标供离线校准增量落盘（即使处于 dry_run 也可提前记录 submit_xy）
         if not metrics.get("order_fast_commit"):
@@ -2141,8 +2305,29 @@ class DamaiU2Bot:
         breakout_window = max(8.0, self.config.congestion_retry_seconds)
         pay_deadline = self._time() + breakout_window
         check_interval = 0.08 if self.config.turbo_mode else 0.35
+        submit_watch_since = watcher.now() if watcher is not None else None
+        last_submit_mono = self._mono()
+        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
 
         while self._time() < pay_deadline:
+            if watcher is not None:
+                alipay_ev = watcher.has_seen(
+                    ("AlipayGphone",),
+                    kinds=("resumed", "displayed", "started"),
+                    since=submit_watch_since,
+                )
+                if alipay_ev is not None:
+                    metrics["logcat_wakes"] = int(metrics.get("logcat_wakes", 0)) + 1
+                    play_payment_alert(self.config.sound_alert)
+                    metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    self._record_step(steps, "检测到切入支付宝收银台，已安全停手")
+                    return RunResult(
+                        status=RunStatus.REACHED_PAYMENT,
+                        message="🎉 订单已提交并进入支付宝收银台！请立即在手机上手动完成支付。",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+
             self._sleep(check_interval)
             nodes = self._dump_nodes()
             state = self._guard_manual_intervention(nodes, steps, metrics)
@@ -2176,7 +2361,47 @@ class DamaiU2Bot:
                     retry_submit = self._find_submit_button(after_nodes)
                     if retry_submit is not None:
                         self._click_node(retry_submit)
+                        last_submit_mono = self._mono()
                         self._record_step(steps, f"拥堵消除后重击提交：{retry_submit.combined_text}")
+                continue
+
+            # 若未弹出弹窗（大麦纯 Toast 限流如 F-10012）仍停留在确认页：先检查硬止损错误，再执行智能退避补击
+            if state == PageState.ORDER_CONFIRM_PAGE:
+                page_texts = " | ".join(
+                    n.combined_text for n in nodes if n.package != "com.android.systemui" and n.combined_text
+                )
+                for sold_kw in SUBMIT_HARD_STOP_SOLD_OUT_MARKERS:
+                    if sold_kw in page_texts:
+                        return RunResult(
+                            status=RunStatus.SOLD_OUT,
+                            message=f"确认页检测到『{sold_kw}』，已立即止损停抢。",
+                            steps=steps,
+                            metrics=metrics,
+                        )
+                for err_kw in SUBMIT_HARD_STOP_ERROR_MARKERS:
+                    if err_kw in page_texts:
+                        return RunResult(
+                            status=RunStatus.FAILED,
+                            message=f"确认页检测到硬错误提示『{err_kw}』，已立即中止，请检查账号或观演人状态。",
+                            steps=steps,
+                            metrics=metrics,
+                        )
+
+                now_mono = self._mono()
+                if (now_mono - last_submit_mono) >= next_retry_wait_sec:
+                    retry_submit = self._find_submit_button(nodes)
+                    if retry_submit is not None:
+                        self._click_node(retry_submit)
+                        last_submit_mono = self._mono()
+                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        metrics["toast_submit_retries"] = int(metrics.get("toast_submit_retries", 0)) + 1
+                        self._record_step(steps, f"[智能退避补点] 仍停留在确认页，重击提交：{retry_submit.combined_text}")
+                    elif self.config.blind_turbo and self._cal_profile and self._cal_profile.submit_xy:
+                        self._tap_calibrated_xy(self._cal_profile.submit_xy)
+                        last_submit_mono = self._mono()
+                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        metrics["toast_submit_retries"] = int(metrics.get("toast_submit_retries", 0)) + 1
+                        self._record_step(steps, f"[智能退避补点] 仍停留在确认页，盲打重击提交：{self._cal_profile.submit_xy}")
 
         return RunResult(
             status=RunStatus.FAILED,
@@ -2202,6 +2427,12 @@ class DamaiU2Bot:
             parts.append("部分校准")
         if "clock_offset_ms" in m:
             parts.append(f"服务器偏移 {m['clock_offset_ms']:+.1f}ms")
+        if "adb_oneway_ms" in m:
+            parts.append(f"ADB单程 {m['adb_oneway_ms']}ms")
+        if "phone_clock_drift_ms" in m:
+            parts.append(f"手机钟差 {m['phone_clock_drift_ms']:+.1f}ms")
+        if m.get("logcat_wakes", 0) > 0:
+            parts.append(f"logcat唤醒 {m['logcat_wakes']}次")
         if m.get("sku_standby_hit"):
             parts.append(f"守点命中 {m.get('sku_standby_ms', 0)}ms")
         elif m.get("sku_standby_fallback"):
@@ -2222,6 +2453,8 @@ class DamaiU2Bot:
             parts.append(f"下单突围 {m['order_ms']}ms")
         if m.get("congestion_hits", 0) > 0:
             parts.append(f"拥堵突围 {m['congestion_hits']}次")
+        if m.get("toast_submit_retries", 0) > 0:
+            parts.append(f"Toast补击 {m['toast_submit_retries']}次")
         if m.get("sku_recoveries", 0) > 0:
             parts.append(f"瞬补 {m['sku_recoveries']}次")
         if m.get("seat_manual_handoff"):
@@ -2317,6 +2550,7 @@ class DamaiU2Bot:
         self._standby_target_date_xy = None
         self._standby_alt_date_xy = None
         self._standby_refreshed_nodes = None
+        self._sku_confirm_sent_mono = None
         try:
             drv = self._ensure_driver()
             self._cached_initial_xml = ensure_damai_foreground(drv, self.config.package_name) or ""
@@ -2385,4 +2619,5 @@ class DamaiU2Bot:
                     self._sleep(0.4 if self.config.turbo_mode else 1.0)
             return last_result
         finally:
+            self._close_activity_watcher()
             self._close_fast_tapper()

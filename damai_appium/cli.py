@@ -18,6 +18,7 @@ from damai_appium.bot import DamaiU2Bot
 from damai_appium.calibration import DEFAULT_CALIBRATION_PATH, run_calibrate
 from damai_appium.clock import ServerClock
 from damai_appium.config import load_config
+from damai_appium.device import pick_device_serial, probe_device_timing
 from damai_appium.inspector import run_env_check, run_inspect
 
 INTERRUPT_EXIT_MSG = "\n🛑 已收到中断指令（Ctrl+C），程序已安全退出（未修改手机任何设置，大麦 App 保持原样）。"
@@ -52,6 +53,28 @@ def main_clock(argv: list[str] | None = None) -> int:
         print(f"最小往返延迟 (Min RTT)：{res.min_rtt_ms:.2f} ms | 平均：{res.avg_rtt_ms:.2f} ms")
         print(f"理论校时误差上限：±{res.uncertainty_ms:.2f} ms")
         print(f"推荐开抢提前量 (lead_time_ms)：{res.recommended_lead_ms} ms")
+
+        # 若检测到唯一在线设备，补充测量 ADB 通道单程延迟与手机时钟偏差
+        try:
+            serial = pick_device_serial()
+            timing = probe_device_timing(serial)
+            if timing is not None:
+                print(
+                    f"📱 ADB 通道延迟 (设备 {serial})：最小RTT {timing.min_rtt_ms:.1f} ms | "
+                    f"单程估算 {timing.oneway_ms:.1f} ms"
+                )
+                if timing.phone_offset_vs_local_ms is not None:
+                    # 手机 - 服务器 = (手机 - 本机) + (本机 - 服务器) = (手机 - 本机) - (服务器 - 本机)
+                    phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - res.offset_ms, 1)
+                    print(f"🕒 手机与大麦服务器时钟差：{phone_vs_server_ms:+.1f} ms")
+                    if abs(phone_vs_server_ms) > 150.0:
+                        print(
+                            f"⚠️  手机时钟与大麦服务器偏差达 {phone_vs_server_ms:+.1f} ms（>150ms），"
+                            "开抢请以服务器校时为准，避免仅看手机页面倒计时提前或滞后！"
+                        )
+        except Exception:
+            pass
+
         print("=" * 54)
         return 0
     except KeyboardInterrupt:
@@ -186,6 +209,7 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.start_time = args.start_time.strip() or None
         if args.lead_ms is not None:
             cfg.lead_time_ms = args.lead_ms
+            cfg.lead_time_explicit = True
         if args.no_sync:
             cfg.sync_server_time = False
         if args.no_sound:

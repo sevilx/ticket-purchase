@@ -24,6 +24,10 @@ UNAVAILABLE_KEYWORDS = ("缺货登记", "已售罄", "售罄", "无票", "缺货
 # 区域关键词（用于票价优先评分）
 AREA_KEYWORDS = ("看台", "内场", "VIP", "vip", "包厢", "亲子", "双人", "套票", "学生", "惠民")
 
+# 下单提交后的硬止损关键词：售罄立即停抢，校验/限购错误立即中止
+SUBMIT_HARD_STOP_SOLD_OUT_MARKERS = ("已售罄", "售罄", "库存不足", "余票不足", "当前票档已售罄")
+SUBMIT_HARD_STOP_ERROR_MARKERS = ("请先选择观演人", "请选择观演人", "限购", "超出限购", "实名认证")
+
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _FULL_DATE_RE = re.compile(r"(?:(\d{4})[-./年])?(\d{1,2})[-./月](\d{1,2})日?")
 
@@ -576,7 +580,7 @@ def find_best_price_node(
 def detect_page_state(nodes: list[UiNode]) -> PageState:
     """
     根据界面节点文本与资源 ID 判断当前处于大麦 App 的哪一阶段页面。
-    判断顺序从高风险中断状态（付款页、安全验证、登录页）向常规业务页面递减。
+    判断顺序从高风险中断状态（跨 App 收银台、付款页、安全验证、登录页）向常规业务页面递减。
     """
     if not nodes:
         return PageState.UNKNOWN
@@ -584,6 +588,21 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
     app_nodes = [n for n in nodes if not _is_system_ui(n)]
     all_texts = " | ".join(n.combined_text for n in app_nodes if n.combined_text)
     all_ids = {n.resource_id for n in app_nodes if n.resource_id}
+    app_packages = {n.package for n in app_nodes if n.package}
+
+    # 0. 跨 App 真实收银台包名直接判定为已锁单待付款页（最高置信度）
+    if "com.eg.android.AlipayGphone" in app_packages or "com.alipay.android.app" in app_packages:
+        return PageState.PAYMENT_PAGE
+    if "com.tencent.mm" in app_packages and any(
+        kw in all_texts for kw in ("立即支付", "确认支付", "微信支付", "输入支付密码", "付款")
+    ):
+        return PageState.PAYMENT_PAGE
+
+    # 确认订单页存在明确提交按钮时，防止确认页内的支付方式提示被误判为收银台
+    has_order_submit_btn = ("cn.damai:id/submit_order" in all_ids) or any(
+        (n.text.strip() in ("立即提交", "提交订单") or n.content_desc.strip() in ("立即提交", "提交订单"))
+        for n in app_nodes
+    )
 
     # 1. 付款收银台或已锁单待付款页（必须第一时间识别并停手交由人工付款）
     payment_markers = (
@@ -593,12 +612,11 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
         "待付款",
         "请尽快完成支付",
         "收银台",
-        "选择支付方式",
         "订单支付",
-        "支付宝支付",
-        "微信支付",
+        "确认支付",
+        "支付成功",
     )
-    if any(marker in all_texts for marker in payment_markers):
+    if not has_order_submit_btn and any(marker in all_texts for marker in payment_markers):
         return PageState.PAYMENT_PAGE
 
     # 2. 滑块或安全验证页面（不可绕过，需暂停人工处理）
@@ -616,21 +634,34 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
         "前方拥堵",
         "当前排队人数过多",
         "人数过多",
+        "同一时间下单人数过多",
+        "下单人数过多",
+        "F-10012",
         "努力刷新",
         "系统繁忙",
         "网络开小差",
         "请稍后再试",
         "再试一次",
+        "继续尝试",
         "操作过于频繁",
     )
     if any(marker in all_texts for marker in congestion_markers):
         return PageState.CONGESTION_DIALOG
 
     # 5. 购票须知/实名制确认弹窗
-    notice_markers = ("购票须知", "实名制购票", "观演须知")
-    notice_btn_markers = ("我知道了", "知道了", "同意并继续", "我已阅读")
+    notice_markers = ("购票须知", "实名制购票", "观演须知", "票务公告")
+    notice_btn_markers = ("我知道了", "知道了", "同意并继续", "我已阅读", "确认并知悉")
     if any(marker in all_texts for marker in notice_markers) and any(
         btn in all_texts for btn in notice_btn_markers
+    ):
+        return PageState.NOTICE_DIALOG
+    if "cn.damai:id/damai_theme_dialog_confirm_btn" in all_ids and (
+        any(marker in all_texts for marker in notice_markers)
+        or (
+            DEFAULT_PRICE_CONTAINER_ID not in all_ids
+            and DEFAULT_PERFORM_CONTAINER_ID not in all_ids
+            and not has_order_submit_btn
+        )
     ):
         return PageState.NOTICE_DIALOG
 
@@ -784,3 +815,43 @@ def is_node_in_viewport(node: UiNode, viewport: tuple[int, int]) -> bool:
         return True
     x1, y1, x2, y2 = node.bounds
     return 0 <= x1 and x2 <= vw and 0 <= y1 and y2 <= vh
+
+
+def find_attendee_checkbox_state(
+    nodes: list[UiNode],
+    user_node: UiNode,
+) -> tuple[bool, UiNode | None]:
+    """
+    识别确认订单页观演人行对应的勾选框状态及实际可点击节点：
+    大麦新版将选中态放在同行右侧 `checkbox` 上，姓名文本本身 checked 恒为 false。
+    返回 `(是否已勾选, 应点击的勾选框节点或回退节点)`，已勾选时绝不再点击防反选。
+    """
+    if user_node.checked or user_node.selected:
+        return True, user_node
+    if user_node.center is None:
+        return False, user_node
+
+    ux, uy = user_node.center
+    best_dist = 99999
+    best_cb: UiNode | None = None
+
+    for n in nodes:
+        if _is_system_ui(n) or n is user_node or n.center is None:
+            continue
+        rid_lower = n.resource_id.lower()
+        is_checkbox_like = any(k in rid_lower for k in ("checkbox", "check_box", "cb_")) or any(
+            k in n.class_name for k in ("CheckBox", "CompoundButton")
+        )
+        if not is_checkbox_like:
+            continue
+        nx, ny = n.center
+        if abs(ny - uy) > 65:
+            continue
+        dist = abs(nx - ux)
+        if dist < best_dist:
+            best_dist = dist
+            best_cb = n
+
+    if best_cb is not None:
+        return bool(best_cb.checked or best_cb.selected), best_cb
+    return False, user_node

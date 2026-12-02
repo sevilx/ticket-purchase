@@ -58,4 +58,4 @@ uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 | `--strict-price` | Re-enable bottom `tv_price` readback verification after tapping a tier (slower by `200–450 ms`) |
 | `--tap-ms <N>` | Override minimum inter-tap pacing in milliseconds (`50` default turbo / `35` blind-turbo) |
 
-When slider verification, an online seat map, or the payment screen appears, the bot sounds an alert so you can finish it manually on your phone.
+When slider verification, an online seat map, or the payment screen (including Alipay handoff) appears, the bot sounds an alert so you can finish it manually on your phone. Built-in guards prevent misreading checkout payment labels, avoid unchecking pre-ticked attendee checkboxes, wake instantly via `adb logcat` events, auto-warn if your phone clock drifts `>150 ms` from Damai servers, and retry transient `F-10012` / Toast rate limits with smart `350–500 ms` backoff.

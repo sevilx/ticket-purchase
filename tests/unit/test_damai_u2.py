@@ -3433,3 +3433,429 @@ def test_recents_pre_trigger_smart_qty_combo_and_reconnect(monkeypatch):
     assert res_st.status == RunStatus.REACHED_PAYMENT
     assert 187 in key_calls and 4 in key_calls
     assert d_st.app_started == 1
+
+
+def test_order_confirm_with_payment_words_not_confused_and_alipay_package_wins():
+    """确认订单页携带支付方式文字时绝不误判为付款页，跨 App 支付宝包名与 F-10012 限流准确识别。"""
+    order_with_pay_text = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" package="cn.damai" bounds="[100,100][500,180]" />
+        <node index="1" text="选择支付方式：支付宝支付 / 微信支付" package="cn.damai" bounds="[100,900][1000,980]" />
+        <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(order_with_pay_text)) == PageState.ORDER_CONFIRM_PAGE
+
+    alipay_xml = """<hierarchy rotation="0">
+      <node index="0" package="com.eg.android.AlipayGphone" text="" bounds="[0,0][1216,2640]" />
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(alipay_xml)) == PageState.PAYMENT_PAGE
+
+    wechat_pay_xml = """<hierarchy rotation="0">
+      <node index="0" package="com.tencent.mm" text="确认支付 ¥680.00" bounds="[0,0][1216,2640]" />
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(wechat_pay_xml)) == PageState.PAYMENT_PAGE
+
+    f10012_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" text="F-10012-01-16-001::亲，同一时间下单人数过多，建议您稍后再试" bounds="[100,800][1100,980]" />
+      <node index="1" package="cn.damai" text="继续尝试" clickable="true" enabled="true" bounds="[300,1100][900,1220]" />
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(f10012_xml)) == PageState.CONGESTION_DIALOG
+
+    theme_notice_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" text="重要购票须知" bounds="[100,800][1100,950]" />
+      <node index="1" package="cn.damai" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" text="确认并知悉" clickable="true" enabled="true" bounds="[300,1200][900,1320]" />
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(theme_notice_xml)) == PageState.NOTICE_DIALOG
+
+
+def test_attendee_checkbox_prevents_uncheck_and_clicks_row_checkbox():
+    """观演人勾选识别同行 checkbox：已预勾绝不反选，未勾则精准点选 checkbox 坐标。"""
+    from damai_appium.matcher import find_attendee_checkbox_state
+
+    order_checkbox_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" resource-id="cn.damai:id/recycler_main" bounds="[0,0][1216,2640]">
+        <node index="0" text="实名观演人" package="cn.damai" bounds="[40,300][400,360]" />
+        <node index="1" text="Attendee1" resource-id="cn.damai:id/text_name" package="cn.damai" checked="false" bounds="[60,420][400,480]" />
+        <node index="2" text="" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" package="cn.damai" checked="true" clickable="true" enabled="true" bounds="[1060,420][1140,480]" />
+        <node index="3" text="Attendee2" resource-id="cn.damai:id/text_name" package="cn.damai" checked="false" bounds="[60,540][400,600]" />
+        <node index="4" text="" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" package="cn.damai" checked="false" clickable="true" enabled="true" bounds="[1060,540][1140,600]" />
+        <node index="5" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    nodes = parse_hierarchy_xml(order_checkbox_xml)
+    u1_node = next(n for n in nodes if n.text == "Attendee1")
+    u2_node = next(n for n in nodes if n.text == "Attendee2")
+    chk1, cb1 = find_attendee_checkbox_state(nodes, u1_node)
+    chk2, cb2 = find_attendee_checkbox_state(nodes, u2_node)
+    assert chk1 is True and cb1 is not None and cb1.center == (1100, 450)
+    assert chk2 is False and cb2 is not None and cb2.center == (1100, 570)
+
+    drv = FakeU2Driver([order_checkbox_xml, order_checkbox_xml, order_checkbox_xml, PAYMENT_XML])
+    bot = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            price_index=0,
+            users=["Attendee1", "Attendee2"],
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    # 不应点击 Attendee1 或其 checkbox(1100, 450)，应点击 Attendee2 的 checkbox(1100, 570) 与提交(925, 2475)
+    assert (1100, 450) not in drv.clicks
+    assert (230, 450) not in drv.clicks
+    assert (1100, 570) in drv.clicks
+    assert (925, 2475) in drv.clicks
+    assert any("防反选" in s and "Attendee1" in s for s in res.steps)
+
+
+def test_toast_rate_limit_smart_backoff_retry_and_hard_stop():
+    """纯 Toast 限流停在确认页时智能退避补点；遇售罄或缺少观演人硬错误立即止损。"""
+    order_stay_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" package="cn.damai" bounds="[100,100][500,180]" />
+        <node index="1" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    alipay_xml = '<hierarchy rotation="0"><node index="0" package="com.eg.android.AlipayGphone" bounds="[0,0][1216,2640]" /></hierarchy>'
+
+    clock_t = {"v": 100.0}
+
+    def fake_sleep(sec: float) -> None:
+        clock_t["v"] += max(sec, 0.25)
+
+    drv = FakeU2Driver(
+        [order_stay_xml, order_stay_xml, order_stay_xml, order_stay_xml, order_stay_xml, alipay_xml]
+    )
+    bot = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            congestion_retry_seconds=5.0,
+            calibration_path="",
+        ),
+        driver=drv,
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("toast_submit_retries", 0) >= 1
+
+    # 2. 硬止损：提交后确认页出现“当前票档已售罄” -> 立即退出返回 SOLD_OUT
+    sold_out_order_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" package="cn.damai" bounds="[100,100][500,180]" />
+        <node index="1" text="当前票档已售罄" package="cn.damai" bounds="[100,800][800,880]" />
+        <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    bot_so = DamaiU2Bot(
+        TicketConfig(price="看台680元", preset_users=True, max_retries=1, sound_alert=False, calibration_path=""),
+        driver=FakeU2Driver([order_stay_xml, order_stay_xml, sold_out_order_xml]),
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res_so = bot_so.run()
+    assert res_so.status == RunStatus.SOLD_OUT
+
+    # 3. 硬止损：提交后确认页提示“请先选择观演人” -> 立即中止返回 FAILED
+    missing_viewer_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" package="cn.damai" bounds="[100,100][500,180]" />
+        <node index="1" text="请先选择观演人" package="cn.damai" bounds="[100,800][800,880]" />
+        <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    bot_err = DamaiU2Bot(
+        TicketConfig(price="看台680元", preset_users=True, max_retries=1, sound_alert=False, calibration_path=""),
+        driver=FakeU2Driver([order_stay_xml, order_stay_xml, missing_viewer_xml]),
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res_err = bot_err.run()
+    assert res_err.status == RunStatus.FAILED and "请先选择观演人" in res_err.message
+
+
+def test_activity_watcher_parsing_wait_and_clean_stop():
+    """ActivityWatcher 兼容 Android 17 events/传统 system 日志解析、零轮询唤醒及安全停止。"""
+    import io
+    import threading
+    from damai_appium.activity_watcher import ActivityWatcher, parse_logcat_activity_line
+
+    # 1. 解析各格式日志
+    assert parse_logcat_activity_line(
+        "I/wm_create_activity( 5209): [0,37803773,12761,cn.damai/.commonbusiness.seatbiz.sku.qilin.ui.NcovSkuActivity,NULL,NULL,NULL,603979776]"
+    ) == ("started", "cn.damai", "NcovSkuActivity")
+    assert parse_logcat_activity_line(
+        "I/wm_on_resume_called( 1374): [37803773,cn.damai.commonbusiness.seatbiz.sku.qilin.ui.NcovSkuActivity,RESUME_ACTIVITY,1]"
+    ) == ("resumed", "cn.damai.commonbusiness.seatbiz.sku.qilin.ui", "NcovSkuActivity")
+    assert parse_logcat_activity_line(
+        "I/wm_activity_launch_time( 5209): [0,37803773,cn.damai/.trade.order.DmOrderActivity,88]"
+    ) == ("displayed", "cn.damai", "DmOrderActivity")
+    assert parse_logcat_activity_line(
+        "I/ActivityTaskManager( 1000): START u0 {act=android.intent.action.VIEW cmp=cn.damai/.trade.order.DmOrderActivity}"
+    ) == ("started", "cn.damai", "DmOrderActivity")
+    assert parse_logcat_activity_line(
+        "I/ActivityTaskManager( 1000): Displayed com.eg.android.AlipayGphone/.FastStartActivity: +120ms"
+    ) == ("displayed", "com.eg.android.AlipayGphone", "FastStartActivity")
+    assert parse_logcat_activity_line("D/Noise( 100): nothing here") is None
+
+    # 2. 伪造异步流验证 wait_for 零轮询唤醒 + stop() 清理
+    class FakeProc:
+        def __init__(self, lines: list[str]):
+            self.stdout = io.StringIO("\n".join(lines) + "\n")
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminated = True
+
+    proc_holder = {}
+
+    def make_proc():
+        p = FakeProc(
+            [
+                "I/wm_create_activity( 5209): [0,1,1,cn.damai/.NcovSkuActivity,NULL]",
+                "I/wm_activity_launch_time( 5209): [0,1,cn.damai/.NcovSkuActivity,42]",
+                "I/wm_on_resume_called( 5209): [2,com.eg.android.AlipayGphone.PayActivity,RESUME_ACTIVITY,1]",
+            ]
+        )
+        proc_holder["p"] = p
+        return p
+
+    watcher = ActivityWatcher("FAKE", adb_exe="adb.exe", popen_factory=make_proc)
+    assert watcher.start() is True
+    ev_sku = watcher.wait_for(("NcovSkuActivity",), kinds=("displayed",), timeout=1.0)
+    assert ev_sku is not None and ev_sku.activity == "NcovSkuActivity"
+    assert watcher.has_seen(("AlipayGphone",), kinds=("resumed",)) is not None
+    assert watcher.wait_for(("NonExistent",), timeout=0.02) is None
+    watcher.stop()
+    assert proc_holder["p"].terminated is True
+    assert watcher.running is False
+
+    # 启动异常应优雅降级为 False
+    bad_watcher = ActivityWatcher("FAKE", adb_exe="adb.exe", popen_factory=lambda: (_ for _ in ()).throw(OSError("no adb")))
+    assert bad_watcher.start() is False
+    assert bad_watcher.running is False
+
+    # 测试默认 _spawn 调用真实 subprocess.Popen 构造与参数拼装
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        spawned_cmds.append(cmd)
+        return FakeProc(["I/wm_on_resume_called( 1): [1,cn.damai.commonbusiness.seatbiz.sku.qilin.ui.NcovSkuActivity,RESUME_ACTIVITY,1]"])
+
+    monkeypatch = None
+    import subprocess
+    orig_popen = subprocess.Popen
+    subprocess.Popen = fake_popen  # type: ignore[assignment]
+    try:
+        sp_watcher = ActivityWatcher("SER123", adb_exe="adb.exe")
+        assert sp_watcher.start() is True
+        ev_sp = sp_watcher.wait_for(("NcovSkuActivity",), kinds=("resumed",), timeout=1.0)
+        assert ev_sp is not None and ev_sp.activity == "NcovSkuActivity"
+        assert sp_watcher.wait_for(("NcovSkuActivity",), kinds=("resumed",), timeout=0.0) is not None
+        assert sp_watcher.has_seen(("NcovSkuActivity",), since=sp_watcher.now() + 999.0) is None
+        sp_watcher.stop()
+        assert spawned_cmds and "-b" in spawned_cmds[0] and "events" in spawned_cmds[0]
+    finally:
+        subprocess.Popen = orig_popen  # type: ignore[assignment]
+
+
+def test_probe_device_timing_and_auto_tune_lead_time_and_clock_drift_warn(monkeypatch, capsys):
+    """验证 ADB 单程延迟与手机时钟偏差探测、自动微调提前量、时钟预警及 bot 零轮询注入。"""
+    from damai_appium import cli
+    from damai_appium.activity_watcher import ActivityEvent
+    from damai_appium.clock import ClockSyncResult, ServerClock
+    from damai_appium.device import DeviceTimingProbe, probe_device_timing
+
+    # 1. probe_device_timing 测试（含 $EPOCHREALTIME 缺失回退 date +%s.%N）
+    class FakeShellDev:
+        def __init__(self, responses):
+            self._responses = list(responses)
+
+        def shell(self, cmd):
+            return self._responses.pop(0) if self._responses else ""
+
+    class FakeClient:
+        def __init__(self, responses):
+            self.dev = FakeShellDev(responses)
+
+        def device(self, serial=None):
+            return self.dev
+
+    sim_m = {"t": 100.0}
+
+    def adv_mono():
+        sim_m["t"] += 0.016  # 每次调用推进 16ms -> 往返 16ms -> 单程 8ms
+        return sim_m["t"]
+
+    probe = probe_device_timing(
+        "FAKE",
+        samples=2,
+        client_factory=lambda: FakeClient(["", "1796227547.500\n", "1796227547.500\n"]),
+        time_fn=lambda: 1796227547.200,  # 手机快本机 300ms
+        mono_fn=adv_mono,
+    )
+    assert probe is not None
+    assert probe.min_rtt_ms == 16.0
+    assert probe.oneway_ms == 8.0
+    assert probe.phone_offset_vs_local_ms == 300.0
+
+    # 2. main_clock 展示 ADB 延迟与手机偏差预警
+    fake_sync = ClockSyncResult(
+        source="mock-mtop",
+        offset_ms=-50.0,
+        min_rtt_ms=20.0,
+        avg_rtt_ms=22.0,
+        uncertainty_ms=10.0,
+        samples_count=6,
+        recommended_lead_ms=65,
+        synced_at_mono=10.0,
+        server_ms_at_anchor=1796227547000.0,
+    )
+    monkeypatch.setattr(ServerClock, "sync", lambda self, samples=6, warmup=1: fake_sync)
+    monkeypatch.setattr(cli, "pick_device_serial", lambda: "FAKE_DEV")
+    monkeypatch.setattr(
+        cli,
+        "probe_device_timing",
+        lambda _s: DeviceTimingProbe(min_rtt_ms=16.0, oneway_ms=8.0, phone_offset_vs_local_ms=250.0),
+    )
+    assert cli.main_clock(["--samples", "3"]) == 0
+    out_clock = capsys.readouterr().out
+    assert "ADB 通道延迟" in out_clock
+    assert "300.0 ms" in out_clock and "150ms" in out_clock
+
+    # 3. wait_until_start_time：未设 lead_time_explicit 自动微调 + 偏差>150ms 预警 + 注入 ActivityWatcher 零轮询唤醒
+    captured_leads: list[int] = []
+    cur_t = {"v": datetime(2098, 12, 31, 23, 59, 55).timestamp()}
+
+    class StubClock:
+        def sync(self, **_kw):
+            return fake_sync
+
+        def wait_until(self, target_dt, lead_time_ms=80, **_kw):
+            captured_leads.append(lead_time_ms)
+            cur_t["v"] = target_dt.timestamp()
+            return 0.5
+
+    class StubWatcher:
+        def __init__(self):
+            self.running = True
+            self.waits: list[tuple[str, ...]] = []
+            self.stopped = False
+
+        def now(self):
+            return cur_t["v"]
+
+        def wait_for(self, markers, kinds=("displayed", "resumed"), timeout=0.5, since=None):
+            self.waits.append(markers)
+            return ActivityEvent(mono_ts=cur_t["v"], kind="resumed", package="cn.damai", activity=markers[0])
+
+        def has_seen(self, markers, kinds=("displayed", "resumed", "started"), since=None):
+            if "AlipayGphone" in markers:
+                return ActivityEvent(mono_ts=cur_t["v"], kind="resumed", package="com.eg.android.AlipayGphone", activity="PayActivity")
+            return None
+
+        def stop(self):
+            self.stopped = True
+
+    detail_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="立即预订" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl" clickable="true" enabled="true" bounds="[500,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    sku_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,700][1216,1200]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[60,720][360,820]" />
+        </node>
+        <node index="1" text="确定" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    order_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" bounds="[100,100][500,180]" />
+        <node index="1" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+
+    stub_watcher = StubWatcher()
+    drv = FakeU2Driver([detail_xml, detail_xml, sku_xml, order_xml, order_xml])
+    bot_auto = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            price_index=0,
+            start_time="2099-01-01 00:00:00",
+            sync_server_time=True,
+            lead_time_explicit=False,
+            preset_users=True,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv,
+        clock=StubClock(),
+        sleep_fn=lambda s: cur_t.__setitem__("v", cur_t["v"] + max(s, 0.05)),
+        time_fn=lambda: cur_t["v"],
+        mono_fn=lambda: cur_t["v"],
+        debug_dump_path=None,
+        activity_watcher=stub_watcher,
+        timing_probe_fn=lambda _s: DeviceTimingProbe(min_rtt_ms=16.0, oneway_ms=8.0, phone_offset_vs_local_ms=250.0),
+    )
+    res_auto = bot_auto.run()
+    assert res_auto.status == RunStatus.REACHED_PAYMENT
+    # 20.0/2 + 8.0 + 40.0 = 58ms
+    assert captured_leads == [58]
+    assert res_auto.metrics.get("effective_lead_ms") == 58
+    assert res_auto.metrics.get("phone_clock_drift_ms") == 300.0
+    assert res_auto.metrics.get("logcat_wakes", 0) >= 2
+    assert any("时钟偏差" in s for s in res_auto.steps)
+    # 外部注入的 watcher 不由 bot 负责 stop
+    assert stub_watcher.stopped is False
+
+    # 4. 手传 lead_time_explicit=True 时严格尊重指定 lead_time_ms
+    captured_leads.clear()
+    cur_t["v"] = datetime(2098, 12, 31, 23, 59, 55).timestamp()
+    bot_explicit = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            price_index=0,
+            start_time="2099-01-01 00:00:00",
+            sync_server_time=True,
+            lead_time_ms=123,
+            lead_time_explicit=True,
+            preset_users=True,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=FakeU2Driver([detail_xml, detail_xml, sku_xml, order_xml, order_xml]),
+        clock=StubClock(),
+        sleep_fn=lambda s: cur_t.__setitem__("v", cur_t["v"] + max(s, 0.05)),
+        time_fn=lambda: cur_t["v"],
+        mono_fn=lambda: cur_t["v"],
+        debug_dump_path=None,
+        activity_watcher=StubWatcher(),
+        timing_probe_fn=lambda _s: DeviceTimingProbe(min_rtt_ms=16.0, oneway_ms=8.0, phone_offset_vs_local_ms=0.0),
+    )
+    bot_explicit.run()
+    assert captured_leads == [123]

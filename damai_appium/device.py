@@ -8,8 +8,9 @@ Android 真机 ADB 探测与 uiautomator2 连接封装模块。
 from __future__ import annotations
 
 import shutil
+import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import adbutils
 import uiautomator2 as u2
@@ -25,6 +26,94 @@ class DeviceInfo:
     state: str
     model: str = ""
     android_version: str = ""
+
+
+@dataclass(frozen=True)
+class DeviceTimingProbe:
+    """真机 ADB 通道延迟与手机端时钟偏差探测结果。"""
+
+    min_rtt_ms: float
+    oneway_ms: float
+    phone_offset_vs_local_ms: float | None = None
+
+
+def _parse_epoch_seconds(raw: str) -> float | None:
+    """从设备 shell 输出中提取 Unix epoch 秒级浮点时间戳。"""
+    for line in (raw or "").splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        try:
+            val = float(token)
+            if val > 1_000_000_000:
+                return val
+        except ValueError:
+            continue
+    return None
+
+
+def probe_device_timing(
+    serial: str,
+    *,
+    samples: int = 3,
+    client_factory: Any | None = None,
+    time_fn: Callable[[], float] = time.time,
+    mono_fn: Callable[[], float] = time.perf_counter,
+) -> DeviceTimingProbe | None:
+    """
+    测量 PC 到 Android 真机的 ADB 通道最小往返延迟，并读取手机 `$EPOCHREALTIME` 与本机时间差。
+    用于微调未显式指定的开抢提前量，以及在手机时钟与大麦服务器偏差较大时提前预警。
+    """
+    try:
+        client = (
+            client_factory()
+            if client_factory is not None
+            else adbutils.AdbClient(host="127.0.0.1", port=5037)
+        )
+        dev = client.device(serial=serial)
+    except Exception:
+        return None
+
+    best_rtt_ms: float | None = None
+    best_offset_ms: float | None = None
+    cmd = "echo $EPOCHREALTIME"
+
+    for attempt in range(max(1, samples)):
+        try:
+            wall_before = time_fn()
+            mono_before = mono_fn()
+            out = str(dev.shell(cmd) or "")
+            mono_after = mono_fn()
+            wall_after = time_fn()
+
+            phone_sec = _parse_epoch_seconds(out)
+            if phone_sec is None and attempt == 0:
+                cmd = "date +%s.%N"
+                wall_before = time_fn()
+                mono_before = mono_fn()
+                out = str(dev.shell(cmd) or "")
+                mono_after = mono_fn()
+                wall_after = time_fn()
+                phone_sec = _parse_epoch_seconds(out)
+
+            rtt_ms = max(0.0, (mono_after - mono_before) * 1000.0)
+            local_mid_ms = ((wall_before + wall_after) / 2.0) * 1000.0
+            offset_ms = (phone_sec * 1000.0 - local_mid_ms) if phone_sec is not None else None
+
+            if best_rtt_ms is None or rtt_ms < best_rtt_ms:
+                best_rtt_ms = rtt_ms
+                best_offset_ms = round(offset_ms, 1) if offset_ms is not None else None
+        except Exception:
+            continue
+
+    if best_rtt_ms is None:
+        return None
+    oneway_ms = round(min(best_rtt_ms / 2.0, 30.0), 1)
+    return DeviceTimingProbe(
+        min_rtt_ms=round(best_rtt_ms, 1),
+        oneway_ms=oneway_ms,
+        phone_offset_vs_local_ms=best_offset_ms,
+    )
 
 
 class AdbFastTapper:
@@ -296,6 +385,10 @@ def connect_u2(serial: str | None = None) -> Any:
             tapper = AdbFastTapper(target_serial)
             tapper.probe_and_warmup()
             setattr(driver, "_damai_fast_tapper", tapper)
+    except Exception:
+        pass
+    try:
+        setattr(driver, "_damai_device_serial", target_serial)
     except Exception:
         pass
     return driver

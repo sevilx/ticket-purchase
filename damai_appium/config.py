@@ -147,6 +147,7 @@ class TicketConfig:
     dry_run: bool = False
     sync_server_time: bool = True
     lead_time_ms: int = 80
+    lead_time_explicit: bool = False
     turbo_mode: bool = True
     blind_turbo: bool = False
     strict_price_verify: bool = False

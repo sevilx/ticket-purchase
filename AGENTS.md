@@ -9,8 +9,8 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 ## 1. Strict Safety, Privacy, and Platform Rules
 
 1. **No Anti-Bot / CAPTCHA Bypass**: Never attempt to bypass slider CAPTCHAs, login screens, or risk-control checks. The engine detects them, plays an audible alert, and waits for the human user to complete them on the phone.
-2. **No Automated Payment**: The bot stops at the checkout/pending-payment screen (`PageState.PAYMENT_PAGE`), sounds an alert, and leaves Damai open in the foreground for the user to pay manually.
-3. **Never Modify Phone System Settings**: Never switch the phone IME/keyboard, disable window animations, or force-kill Damai (`stop=True` is forbidden).
+2. **No Automated Payment**: The bot stops at the checkout/pending-payment screen (`PageState.PAYMENT_PAGE`, including cross-app switches into `com.eg.android.AlipayGphone` or WeChat payment), sounds an alert, and leaves Damai/cashier open in the foreground for the user to pay manually. When `立即提交 / 提交订单` is visible on Damai's order confirmation page, embedded `"支付宝支付 / 选择支付方式"` labels will not trigger a false payment stop.
+3. **Never Modify Phone System Settings**: Never switch the phone IME/keyboard, disable window animations, or force-kill Damai (`stop=True` is forbidden). Always ensure any background `adb logcat` watcher (`ActivityWatcher`) stops cleanly without leaving orphan processes.
 4. **PII Protection Before Git Push**: Never commit or push real attendee names, phone numbers, or device serials in `damai_appium/config.jsonc` or tests. Always sanitize `"users"` back to placeholders such as `["Attendee1"]` before any `git commit` / `git push`.
 5. **Android 17 Compatibility**: Never call `driver.info` (raises `ApplicationSharedMemory not initialized`) and never rely solely on `driver.app_current()` (can lag behind the active window). Use `fast_dump_hierarchy(driver)` and XML package checks instead.
 6. **Damai UI Language Rule**: The Damai Android app **only has a Simplified Chinese UI** (no English version). When writing `keyword` (`artist`), `city`, `price`, or `users`, **always keep the exact Chinese text shown in Damai** (for example `"周杰伦"`, `"深圳"`, `"看台680元"`, `"张三"` — never translate `"深圳"` into `"Shenzhen"`).
@@ -31,11 +31,11 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 | `date_index` / `--date-index` | 隐藏日期场次索引 | 从 `0` 开始；单场自动选中，多场隐藏日期时会自动启用**离线局部 OCR** 识别日期（也可通过 `damai-inspect` 确认后手填索引作为加速） |
 | `price` / `--price` | 目标票档价格 | 填中文票档或精确数字（支持**离线局部 OCR** 自动区分「内场980元」与「看台980元」且不误选 `1980`），如 `"看台680元"`、`"内场980元"` |
 | `price_index` / `--price-index` | 票档索引兜底 | 设为 `null` 时会自动跳过「缺货登记」并用底部实时单价 `tv_price` 核验；也可填整数 `0, 1, 2...` |
-| `users` / `--users` | 实名观演人姓名 | 须与大麦 App「常用观演人」中已绑定的实名完全一致，如 `["张三"]` 或 `["张三", "李四"]` |
+| `users` / `--users` | 实名观演人姓名 | 须与大麦 App「常用观演人」中已绑定的实名完全一致，如 `["张三"]` 或 `["张三", "李四"]`（已自动校验同行 `checkbox` 状态防止对已预勾观演人反选） |
 | `ticket_count` | 购买张数 | `null` 表示自动等于 `users` 人数（如 1 人即 1 张） |
-| `if_commit_order` | 是否自动点提交订单 | `true`：自动点提交并进入付款页停手；`false`：停在确认订单页不提交 |
+| `if_commit_order` | 是否自动点提交订单 | `true`：自动点提交并支持 `F-10012` / 纯 Toast 限流 `350~500ms` 智能退避补击（遇售罄/未选观演人立即止损），到达支付宝或待付款页停手；`false`：停在确认订单页不提交 |
 | `start_time` / `--start-time` | 定时开抢时间 | 格式 `"YYYY-MM-DD HH:MM:SS"`，如 `"2026-12-01 12:00:00"`；立即运行填 `null` |
-| `lead_time_ms` / `--lead-ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒，建议先运行 `uv run damai-clock` 测算后填入推荐值 |
+| `lead_time_ms` / `--lead-ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒；未手传 `--lead-ms` 时会结合 MTOP RTT/2 与实测 ADB 单程延迟自动微调，手传 `--lead-ms` 则严格锁定；同时检测手机与服务器时钟差（`>150ms` 高亮预警） |
 | `blind_turbo` / `--blind-turbo` | 路线 B 盲打极速档 | `true`（推荐先演练或校准一次后开启）：选票页就绪后零中途抓树，按实时坐标执行智能张数差值原子多连击（`[票档 -> + × N -> 确定]`，攻略已带满目标张数和价位则单点直冲「确定」），并在开启 `--preset-users` 时支持确认页首帧抢跑提交 |
 | `preset_users` / `--preset-users` | 预选观演人直冲提交 | `true`：信任你已在大麦 App「抢票攻略」中预选好观演人，进确认订单页跳过找人与勾选直接点提交 |
 | `sku_standby` / `--sku-standby` | 选票页零点守点热刷新 | `true`：停在选票页，在开抢前 `-300ms` 自动预切 Android 最近任务（`onPause`）、准点 `BACK` 瞬回触发 `NcovSkuActivity.onResume()` 热刷新并秒选多张原子连击；超时未解锁自动退回详情页兜底 |
@@ -99,7 +99,7 @@ Always run these before a live drop:
 # 1. Check bundled ADB, USB device (auto-prefers single USB device), Damai install, config, and MTOP clock
 uv run damai-check
 
-# 2. Measure exact MTOP clock offset & recommended lead_time_ms
+# 2. Measure exact MTOP clock offset, ADB one-way dispatch latency & phone clock drift (>150ms auto-warns)
 uv run damai-clock
 
 # 3. Optional offline pre-calibration (open SKU/detail page on phone -> caches session/tier indices for 0 ms OCR)
