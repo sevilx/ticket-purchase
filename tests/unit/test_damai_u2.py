@@ -2832,3 +2832,604 @@ def test_sliding_window_viewport_visible_tap_cmd_input_and_home_guard(capsys):
     )
     out = capsys.readouterr().out
     assert "选票确认 620.0ms(进页380.0+出档180.0+连击60.0)" in out
+
+
+def test_sku_standby_refresh_fallback_and_top_hidden_perform_scroll(monkeypatch, capsys):
+    from PIL import Image
+    from damai_appium import cli, vision
+    from damai_appium.bot import RunResult
+    from damai_appium.matcher import get_show_title, is_sku_in_reserve_mode, is_sku_unlocked_for_purchase
+
+    # 1. get_show_title 识别详情页 info_v2_title_tv1 + is_sku_in_reserve_mode 区分预约态与购票态
+    detail_v2_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="深圳·巡回演唱会-深圳站" resource-id="cn.damai:id/info_v2_title_tv1"
+            class="android.widget.TextView" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[403,433][1132,572]" />
+      <node index="1" text="立即预订" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+            class="android.widget.FrameLayout" package="cn.damai" clickable="true" selected="false"
+            checked="false" enabled="true" bounds="[368,2394][1181,2553]" />
+    </hierarchy>
+    """
+    assert get_show_title(parse_hierarchy_xml(detail_v2_xml)) == "深圳·巡回演唱会-深圳站"
+
+    reserve_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="预约想看票档" resource-id="" class="android.widget.TextView" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,160][600,230]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,289][1142,742]">
+        <node index="3" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,289][1142,342]" />
+        <node index="4" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,342][1142,542]" />
+        <node index="5" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,542][1142,742]" />
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,910][666,1310]">
+        <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,910][645,1110]">
+          <node index="0" text="可预约" resource-id="" class="android.widget.TextView" package="cn.damai"
+                clickable="false" selected="false" checked="false" enabled="true" bounds="[80,920][200,980]" />
+        </node>
+      </node>
+      <node index="3" text="取消预约" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2400][1100,2550]" />
+    </hierarchy>
+    """
+    scrolled_top_reserve_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="预约想看票档" resource-id="" class="android.widget.TextView" package="cn.damai"
+            clickable="false" selected="false" checked="false" enabled="true" bounds="[74,160][600,230]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,342][1142,1000]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,342][1142,542]" />
+        <node index="1" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,542][1142,742]" />
+        <node index="2" text="" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,742][1142,942]" />
+      </node>
+      <node index="2" text="取消预约" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2400][1100,2550]" />
+    </hierarchy>
+    """
+    unlocked_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,342][1142,742]">
+        <node index="0" text="2026-12-25 周五" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,342][1142,542]" />
+        <node index="1" text="2026-12-26 周六" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,542][1142,742]" />
+      </node>
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,910][666,1110]">
+        <node index="0" text="看台680元" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,910][645,1110]" />
+      </node>
+      <node index="2" text="确定" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[100,2400][1100,2550]" />
+    </hierarchy>
+    """
+    assert is_sku_in_reserve_mode(parse_hierarchy_xml(reserve_sku_xml)) is True
+    assert is_sku_in_reserve_mode(parse_hierarchy_xml(unlocked_sku_xml)) is False
+    assert is_sku_unlocked_for_purchase(parse_hierarchy_xml(reserve_sku_xml)) is None
+    # 空文本 btn_buy_view 过渡帧不应误判为解锁
+    transition_empty_btn_xml = unlocked_sku_xml.replace('text="确定"', 'text=""')
+    assert is_sku_unlocked_for_purchase(parse_hierarchy_xml(transition_empty_btn_xml)) is None
+    assert is_sku_unlocked_for_purchase(parse_hierarchy_xml(unlocked_sku_xml)) is not None
+    # 当仅露出 idx=3,4,5 时请求 date_index=0 不得错把 items[0]（即 idx=3）当场次0返回
+    from damai_appium.matcher import find_fallback_date_node
+
+    wrong_idx_node, _ = find_fallback_date_node(parse_hierarchy_xml(reserve_sku_xml), date_index=0)
+    assert wrong_idx_node is None
+
+    # 2. 配置校验与 CLI 参数传递 --sku-standby --standby-fallback-ms
+    with pytest.raises(ValueError, match="sku_standby_fallback_ms"):
+        TicketConfig(price="680", sku_standby_fallback_ms=50).validate()
+
+    captured_cfg: dict[str, Any] = {}
+
+    class StubBot:
+        def __init__(self, cfg):
+            captured_cfg["cfg"] = cfg
+
+        def run(self):
+            return RunResult(status=RunStatus.DRY_RUN_DONE, message="ok")
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+    assert cli.main_buy(["--price", "看台680元", "--sku-standby", "--standby-fallback-ms", "600", "--dry-run"]) == 0
+    assert captured_cfg["cfg"].sku_standby is True
+    assert captured_cfg["cfg"].sku_standby_fallback_ms == 600
+
+    # 3. 顶部场次被滚出屏幕（仅露出 idx=3,4,5）时，安全下滑拉回顶部再 OCR 找到 2026-12-25（起点 y>=280 不碰通知栏）
+    class ScrollTestOcr:
+        def __call__(self, arr):
+            return ([[[[10, 10], [100, 10], [100, 60], [10, 60]], "2027-01-01", 0.98]], None)
+
+    call_idx = {"n": 0}
+
+    class TopScrollOcr:
+        def __call__(self, arr):
+            call_idx["n"] += 1
+            if call_idx["n"] <= 2:
+                return ([[[[10, 10], [200, 10], [200, 60], [10, 60]], "2027-01-01", 0.98]], None)
+            return ([[[[10, 10], [200, 10], [200, 60], [10, 60]], "2026-12-25", 0.99]], None)
+
+    monkeypatch.setattr(vision, "_OCR_ENGINE", TopScrollOcr())
+    monkeypatch.setattr(vision, "_OCR_INIT_FAILED", False)
+
+    class SwipeDriver(FakeU2Driver):
+        def __init__(self, pages):
+            super().__init__(pages)
+            self.swipes: list[tuple[int, int, int, int]] = []
+            self.backs = 0
+            self.recents = 0
+            self.app_starts = 0
+
+        def screenshot(self):
+            return Image.new("RGB", (1216, 2640), color=(255, 255, 255))
+
+        def swipe(self, fx, fy, tx, ty, duration=0.1):
+            self.swipes.append((fx, fy, tx, ty))
+
+        def press(self, key):
+            if key == "back":
+                self.backs += 1
+            elif key == "recent":
+                self.recents += 1
+
+        def app_start(self, pkg, stop=False):
+            self.app_starts += 1
+
+    scroll_drv = SwipeDriver(
+        [
+            reserve_sku_xml,          # ensure_damai_foreground
+            reserve_sku_xml,          # _step_select_date_and_price 首次抓帧（仅见 idx=3,4,5）
+            scrolled_top_reserve_xml, # 上滑后抓帧（见 idx=0,1 并 OCR 命中 2026-12-25）
+            unlocked_sku_xml,         # 点场次后出票档与确定
+            ORDER_CONFIRM_XML,
+            PAYMENT_XML,
+        ]
+    )
+    scroll_bot = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            preset_users=True,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=scroll_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    scroll_res = scroll_bot.run()
+    assert scroll_res.status == RunStatus.REACHED_PAYMENT
+    assert len(scroll_drv.swipes) >= 1
+    assert scroll_drv.swipes[0][1] >= 280 and scroll_drv.swipes[0][3] > scroll_drv.swipes[0][1]
+
+    # 3.5 _prelock_hot_buy_button 在 sku_standby=True 且停留在选票页时自动上滑并锁定 target/alt 坐标
+    prelock_drv = SwipeDriver([reserve_sku_xml, scrolled_top_reserve_xml])
+    prelock_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-25", price="看台680元", sku_standby=True, calibration_path=""),
+        driver=prelock_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    prelock_steps: list[str] = []
+    prelock_bot._prelock_hot_buy_button(prelock_steps)
+    assert prelock_bot._standby_armed_on_sku is True
+    assert prelock_bot._standby_target_date_xy is not None
+    assert prelock_bot._standby_alt_date_xy is not None
+    assert any("选票页守点" in s for s in prelock_steps)
+
+    # 4. --sku-standby 切出切回触发 onResume 原地刷新命中模式：在选票页解锁后直接进入选票下单
+    standby_hit_drv = SwipeDriver([unlocked_sku_xml, unlocked_sku_xml, unlocked_sku_xml, unlocked_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    standby_hit_bot = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            sku_standby=True,
+            sku_standby_fallback_ms=600,
+            preset_users=True,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=standby_hit_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    hit_res = standby_hit_bot.run()
+    assert hit_res.status == RunStatus.REACHED_PAYMENT
+    assert hit_res.metrics.get("sku_standby_hit") is True
+    assert standby_hit_drv.recents == 1
+    assert standby_hit_drv.backs == 1
+    standby_hit_bot._print_performance_report(hit_res)
+    assert "守点命中" in capsys.readouterr().out
+
+    # 5. --sku-standby 原地刷新超时自动回退详情页兜底：onResume 未解锁超时 -> 按 back 回 detail_page -> 点购买 -> 抢票成功
+    mono_clock = {"t": 0.0}
+
+    def fake_mono() -> float:
+        return mono_clock["t"]
+
+    def fake_sleep(sec: float) -> None:
+        mono_clock["t"] += max(sec, 0.25)
+
+    fallback_drv = SwipeDriver(
+        [
+            reserve_sku_xml,  # step_select_city probe
+            reserve_sku_xml,  # _return_from_recents_to_damai 确认前台
+            reserve_sku_xml,  # standby poll 1
+            reserve_sku_xml,  # standby poll 2 (超时后读取返回)
+            detail_v2_xml,    # 第2次 back 后回到 detail_page
+            detail_v2_xml,    # 详情页点立即预订
+            unlocked_sku_xml, # 进真正购票态 sku_select_page
+            ORDER_CONFIRM_XML,
+            PAYMENT_XML,
+        ]
+    )
+    fallback_bot = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            sku_standby=True,
+            sku_standby_fallback_ms=300,
+            preset_users=True,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=fallback_drv,
+        sleep_fn=fake_sleep,
+        mono_fn=fake_mono,
+        debug_dump_path=None,
+    )
+    fb_res = fallback_bot.run()
+    assert fb_res.status == RunStatus.REACHED_PAYMENT
+    assert fb_res.metrics.get("sku_standby_fallback") is True
+    assert fallback_drv.backs == 2
+    fallback_bot._print_performance_report(fb_res)
+    assert "守点回退兜底" in capsys.readouterr().out
+
+    # 6. 覆盖底部翻找、双切场守点坐标刷新、到顶未匹配及 calibration.py 顶部场次上滑找回
+    import tempfile
+    from damai_appium import calibration
+
+    # 6.1 calibration.py 上滑找回隐藏场次
+    cal_swipe_drv = SwipeDriver([reserve_sku_xml, scrolled_top_reserve_xml])
+    call_idx["n"] = 0
+    with tempfile.TemporaryDirectory() as td:
+        cp = Path(td) / "scroll_cal.json"
+        assert (
+            calibration.run_calibrate(
+                keyword="汪苏泷",
+                city="深圳",
+                date="2026-12-25",
+                price="看台680元",
+                calibration_path=cp,
+                driver=cal_swipe_drv,
+            )
+            == 0
+        )
+        assert calibration.load_calibration_store(cp)["汪苏泷|深圳"].date_index == 0
+
+    # 6.2 _scroll_sku_list("to_bottom") 与完全无目标日期的翻找结束路径
+    no_match_ocr = type("NoMatchOcr", (), {"__call__": lambda self, arr: ([[[[10, 10], [200, 10], [200, 60], [10, 60]], "2027-02-02", 0.99]], None)})()
+    monkeypatch.setattr(vision, "_OCR_ENGINE", no_match_ocr)
+    bottom_drv = SwipeDriver([reserve_sku_xml, reserve_sku_xml, scrolled_top_reserve_xml, reserve_sku_xml, reserve_sku_xml])
+    bottom_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-25", price="看台680元", max_retries=1, sound_alert=False, calibration_path=""),
+        driver=bottom_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    bottom_res = bottom_bot.run()
+    assert bottom_res.status == RunStatus.SOLD_OUT
+    assert len(bottom_drv.swipes) >= 2
+
+    # 6.3 守点双切场刷新直接跳确认页（target+alt / 仅 target）
+    combo_hit_drv = SwipeDriver([unlocked_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    combo_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-25", price="看台680元", sku_standby=True, preset_users=True, sound_alert=False, calibration_path=""),
+        driver=combo_hit_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    combo_bot._standby_target_date_xy = (608, 442)
+    combo_bot._standby_alt_date_xy = (608, 642)
+    assert combo_bot.run().status == RunStatus.REACHED_PAYMENT
+
+    single_hit_drv = SwipeDriver([unlocked_sku_xml, PAYMENT_XML])
+    single_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-25", price="看台680元", sku_standby=True, preset_users=True, sound_alert=False, calibration_path=""),
+        driver=single_hit_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    single_bot._standby_target_date_xy = (608, 442)
+    single_bot._standby_alt_date_xy = None
+    assert single_bot.run().status == RunStatus.REACHED_PAYMENT
+
+    # 6.4 守点阶段遇用户提前手退回详情页时直接回退兜底
+    early_back_drv = SwipeDriver([unlocked_sku_xml, detail_v2_xml, detail_v2_xml, unlocked_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    early_back_bot = DamaiU2Bot(
+        TicketConfig(city="深圳", date="2026-12-25", price="看台680元", sku_standby=True, preset_users=True, sound_alert=False, calibration_path=""),
+        driver=early_back_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    assert early_back_bot.run().status == RunStatus.REACHED_PAYMENT
+
+
+def test_recents_pre_trigger_smart_qty_combo_and_reconnect(monkeypatch):
+    from damai_appium.clock import ClockSyncResult, ServerClock
+    from damai_appium.matcher import get_selected_ticket_count
+
+    # 1. AdbFastTapper.keyevent / keepalive 与 connect_u2 瞬断自动重连
+    cmds: list[bytes] = []
+
+    class Conn:
+        def send(self, b):
+            cmds.append(b)
+
+        def close(self):
+            pass
+
+    tapper = device.AdbFastTapper(
+        "DEV1",
+        tap_cmd="cmd input tap",
+        client_factory=lambda: SimpleNamespace(device=lambda serial: SimpleNamespace(shell=lambda _c, stream=True: Conn())),
+    )
+    assert tapper.keyevent(187) is True
+    assert cmds[-1] == b"cmd input keyevent 187 &\n"
+    assert tapper.keyevent(4) is True
+    assert cmds[-1] == b"cmd input keyevent 4 &\n"
+    assert tapper.keepalive() is True
+    assert cmds[-1] == b":\n"
+    tapper.close()
+
+    conn_calls = {"n": 0}
+
+    class FakeDrv:
+        def __init__(self, fail_dump: bool):
+            self.fail_dump = fail_dump
+            self.jsonrpc = SimpleNamespace(getConfigurator=lambda: {}, setConfigurator=lambda _c: None)
+            self.settings = {}
+
+        def implicitly_wait(self, _v):
+            pass
+
+        def dump_hierarchy(self, **_kw):
+            if self.fail_dump:
+                raise ConnectionResetError("Remote end closed connection without response")
+            return "<hierarchy />"
+
+    def fake_connect(_serial):
+        conn_calls["n"] += 1
+        return FakeDrv(fail_dump=(conn_calls["n"] == 1))
+
+    monkeypatch.setattr(device, "pick_device_serial", lambda _s=None: "DEV1")
+    monkeypatch.setattr(device.u2, "connect", fake_connect)
+    monkeypatch.setattr(device, "AdbFastTapper", lambda _s: SimpleNamespace(probe_and_warmup=lambda: "cmd input tap"))
+    reconn_drv = device.connect_u2("DEV1")
+    assert conn_calls["n"] == 2
+    assert getattr(reconn_drv, "_damai_probe_xml") == "<hierarchy />"
+
+    # 2. ServerClock.wait_until 5s/2s 保活与 -300ms pre_trigger 触发验证
+    base_ts = datetime(2030, 1, 1, 11, 59, 54).timestamp()
+    sim_t = {"v": base_ts}
+
+    def clk_time():
+        return sim_t["v"]
+
+    def clk_mono():
+        return sim_t["v"]
+
+    def clk_sleep(s):
+        sim_t["v"] += s
+
+    clk = ServerClock(time_fn=clk_time, mono_fn=clk_mono, sleep_fn=clk_sleep)
+    clk.last_sync = ClockSyncResult(
+        source="mock",
+        offset_ms=0.0,
+        min_rtt_ms=20.0,
+        avg_rtt_ms=20.0,
+        uncertainty_ms=10.0,
+        samples_count=3,
+        recommended_lead_ms=65,
+        synced_at_mono=base_ts,
+        server_ms_at_anchor=base_ts * 1000.0,
+    )
+    marks: list[str] = []
+    target_dt = datetime(2030, 1, 1, 12, 0, 0)
+    clk.wait_until(
+        target_dt,
+        lead_time_ms=0,
+        resync_before_sec=0.0,
+        prewarm_callbacks=[(5.0, lambda: marks.append("w5")), (2.0, lambda: marks.append("w2"))],
+        pre_trigger_ms=300.0,
+        on_pre_trigger=lambda: marks.append("pre300"),
+    )
+    assert marks == ["w5", "w2", "pre300"]
+
+    # 3. get_selected_ticket_count 与 3 张票智能差值原子连击（1 张 -> 4连击；已填好 3 张 -> 直击确定）
+    qty1_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout"
+            class="android.widget.LinearLayout" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,342][1142,542]">
+        <node index="0" text="2026-12-25" resource-id="" class="android.view.ViewGroup" package="cn.damai"
+              clickable="true" selected="true" checked="false" enabled="true" bounds="[74,342][1142,542]" />
+      </node>
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout"
+            class="android.view.ViewGroup" package="cn.damai" clickable="false" selected="false"
+            checked="false" enabled="true" bounds="[74,910][666,1110]">
+        <node index="0" text="看台680元" resource-id="" class="android.widget.FrameLayout" package="cn.damai"
+              clickable="true" selected="false" checked="false" enabled="true" bounds="[74,910][645,1110]" />
+      </node>
+      <node index="2" text="1" resource-id="cn.damai:id/tv_num" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[880,2100][950,2180]" />
+      <node index="3" text="+" resource-id="cn.damai:id/img_jia" class="android.widget.ImageView"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[960,2100][1040,2180]" />
+      <node index="4" text="¥680" resource-id="cn.damai:id/tv_price" class="android.widget.TextView"
+            package="cn.damai" clickable="false" selected="false" checked="false" enabled="true"
+            bounds="[100,2420][260,2500]" />
+      <node index="5" text="确定" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+            package="cn.damai" clickable="true" selected="false" checked="false" enabled="true"
+            bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+    qty3_preset_xml = qty1_sku_xml.replace('text="1"', 'text="3"').replace('text="¥680"', 'text="¥2040"')
+    assert get_selected_ticket_count(parse_hierarchy_xml(qty1_sku_xml)) == 1
+    assert get_selected_ticket_count(parse_hierarchy_xml(qty3_preset_xml)) == 3
+    qty2_adj_xml = qty1_sku_xml.replace('resource-id="cn.damai:id/tv_num"', 'resource-id=""').replace('text="1"', 'text="2"')
+    assert get_selected_ticket_count(parse_hierarchy_xml(qty2_adj_xml)) == 2
+    assert get_selected_ticket_count([]) == 1
+
+    seq_calls: list[list[tuple[int, int]]] = []
+    key_calls: list[int] = []
+
+    class ComboStubTapper:
+        tap_cmd = "cmd input tap"
+
+        def tap(self, x, y):
+            return True
+
+        def tap_sequence(self, pts, gap_sec=0.0):
+            seq_calls.append(list(pts))
+            return True
+
+        def keyevent(self, code):
+            key_calls.append(code)
+            return True
+
+        def keepalive(self):
+            return True
+
+        def close(self):
+            pass
+
+    class Combo3Driver(FakeU2Driver):
+        def __init__(self, pages):
+            super().__init__(pages)
+            self._damai_fast_tapper = ComboStubTapper()
+            self.app_started = 0
+
+        def app_start(self, pkg, stop=False):
+            self.app_started += 1
+
+    # 3.1 当前1张、买3张 -> 一次发出 [票档, 加号, 加号, 确定] 4连击，且确认页首帧抢跑提交
+    d_3a = Combo3Driver([qty1_sku_xml, qty1_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    bot_3a = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            price_index=0,
+            users=["U1", "U2", "U3"],
+            blind_turbo=True,
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=d_3a,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    res_3a = bot_3a.run()
+    assert res_3a.status == RunStatus.REACHED_PAYMENT
+    assert res_3a.metrics.get("order_fast_commit") is True
+    assert len(seq_calls[-1]) == 4
+    assert seq_calls[-1] == [(359, 1010), (1000, 2140), (1000, 2140), (949, 2479)]
+
+    # 3.2 大麦攻略已带出 3 张且底部金额 2040 匹配 -> 跳过选票和加号，直接点击确定 [(949, 2479)]
+    seq_calls.clear()
+    d_3b = Combo3Driver([qty3_preset_xml, qty3_preset_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    bot_3b = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            price_index=0,
+            users=["U1", "U2", "U3"],
+            blind_turbo=True,
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=d_3b,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    res_3b = bot_3b.run()
+    assert res_3b.status == RunStatus.REACHED_PAYMENT
+    assert seq_calls[-1] == [(949, 2479)]
+
+    # 4. --sku-standby + start_time 完整触发 -300ms 预切最近任务(187) -> BACK(4) -> app_start 兜底拉回
+    key_calls.clear()
+    launcher_xml = '<hierarchy rotation="0"><node index="0" package="com.android.launcher" bounds="[0,0][1216,2640]" /></hierarchy>'
+    d_st = Combo3Driver([qty1_sku_xml, launcher_xml, launcher_xml, qty1_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    bot_st = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-25",
+            price="看台680元",
+            price_index=0,
+            users=["U1"],
+            sku_standby=True,
+            blind_turbo=True,
+            preset_users=True,
+            start_time="2099-01-01 00:00:00",
+            sync_server_time=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=d_st,
+        clock=clk,
+        time_fn=lambda: sim_t["v"],
+        mono_fn=lambda: sim_t["v"],
+        sleep_fn=clk_sleep,
+        debug_dump_path=None,
+    )
+    sim_t["v"] = datetime(2098, 12, 31, 23, 59, 54).timestamp()
+
+    def fake_clk_sync(**_kw):
+        res_sync = ClockSyncResult(
+            source="mock",
+            offset_ms=0.0,
+            min_rtt_ms=20.0,
+            avg_rtt_ms=20.0,
+            uncertainty_ms=10.0,
+            samples_count=3,
+            recommended_lead_ms=65,
+            synced_at_mono=sim_t["v"],
+            server_ms_at_anchor=sim_t["v"] * 1000.0,
+        )
+        clk.last_sync = res_sync
+        return res_sync
+
+    monkeypatch.setattr(clk, "sync", fake_clk_sync)
+    fake_clk_sync()
+    res_st = bot_st.run()
+    assert res_st.status == RunStatus.REACHED_PAYMENT
+    assert 187 in key_calls and 4 in key_calls
+    assert d_st.app_started == 1

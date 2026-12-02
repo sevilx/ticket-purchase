@@ -102,6 +102,15 @@ class AdbFastTapper:
         """非阻塞异步下发单次点击（约 0.1ms 返回），失败返回 False 以便上层平滑降级。"""
         return self._send_raw(f"{self.tap_cmd} {int(x)} {int(y)} &\n")
 
+    def keyevent(self, keycode: int) -> bool:
+        """非阻塞异步下发系统按键事件（如 187=最近任务、4=返回），自动复用免 JVM 前缀。"""
+        key_prefix = "cmd input keyevent" if self.tap_cmd.startswith("cmd input") else "input keyevent"
+        return self._send_raw(f"{key_prefix} {int(keycode)} &\n")
+
+    def keepalive(self) -> bool:
+        """向持久 ADB Shell 流发送空指令保活，断流时自动重连。"""
+        return self._send_raw(":\n")
+
     def tap_sequence(self, points: list[tuple[int, int]], gap_sec: float = 0.0) -> bool:
         """将多个点击封装进同一个后台顺序子 shell，严格按序执行且绝不阻塞抓树。"""
         if not points:
@@ -239,27 +248,32 @@ def connect_u2(serial: str | None = None) -> Any:
     捕获常见的 UiAutomationService 冲突错误，给出中文排查指引。
     """
     target_serial = pick_device_serial(serial)
-    try:
-        driver = u2.connect(target_serial)
-        # Android 17 真机下调用 driver.info 会触发 ApplicationSharedMemory not initialized，
-        # 因此严禁使用 driver.info，改用极速抓树探测并缓存供 ensure_damai_foreground 直接复用（省 ~140ms）
-        probe_xml = fast_dump_hierarchy(driver)
+    transient_markers = ("Remote end closed", "RemoteDisconnected", "ConnectionReset", "Connection aborted")
+    for attempt in range(2):
         try:
-            setattr(driver, "_damai_probe_xml", probe_xml)
-        except Exception:
-            pass
-    except Exception as exc:
-        err_text = str(exc)
-        if "already registered" in err_text or "UiAutomation" in err_text:
-            raise RuntimeError(
-                "手机端 UiAutomation 无障碍通道当前已被其他服务占用，无法启动 uiautomator2。\n"
-                "常见占用源（Android 系统同一时刻仅允许 1 个 UiAutomation 连接）：\n"
-                "1. 手机上开启了 GKD (li.songe.gkd) 的 ADB/Shizuku 特权模式或其他跳广告/连点器工具；\n"
-                "2. 上一次未退出的 Appium / AutoJS / 自动化测试服务。\n"
-                "解决办法：在手机上暂时关闭 GKD 特权服务（或改用普通无障碍模式/暂时停用），"
-                "然后重新运行 `uv run damai-inspect` 验证。"
-            ) from exc
-        raise
+            driver = u2.connect(target_serial)
+            # Android 17 真机下调用 driver.info 会触发 ApplicationSharedMemory not initialized，
+            # 因此严禁使用 driver.info，改用极速抓树探测并缓存供 ensure_damai_foreground 直接复用（省 ~140ms）
+            probe_xml = fast_dump_hierarchy(driver)
+            try:
+                setattr(driver, "_damai_probe_xml", probe_xml)
+            except Exception:
+                pass
+            break
+        except Exception as exc:
+            err_text = str(exc)
+            if "already registered" in err_text or "UiAutomation" in err_text:
+                raise RuntimeError(
+                    "手机端 UiAutomation 无障碍通道当前已被其他服务占用，无法启动 uiautomator2。\n"
+                    "常见占用源（Android 系统同一时刻仅允许 1 个 UiAutomation 连接）：\n"
+                    "1. 手机上开启了 GKD (li.songe.gkd) 的 ADB/Shizuku 特权模式或其他跳广告/连点器工具；\n"
+                    "2. 上一次未退出的 Appium / AutoJS / 自动化测试服务。\n"
+                    "解决办法：在手机上暂时关闭 GKD 特权服务（或改用普通无障碍模式/暂时停用），"
+                    "然后重新运行 `uv run damai-inspect` 验证。"
+                ) from exc
+            if attempt == 0 and any(m in err_text for m in transient_markers):
+                continue
+            raise
 
     # 缩短元素等待与空闲超时，并将 UiAutomator 动作确认延时清零（消除 500ms 同步阻塞）
     try:

@@ -40,17 +40,21 @@ Open the target event detail page on your phone, then run:
 # 1. Dry run (stops before Submit Order & auto-records calibration coordinates for later --blind-turbo)
 uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --dry-run
 
-# 2. Scheduled drop at maximum speed (MTOP clock sync + Route B combo taps + pre-selected attendee)
-uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "内场980元" --users "Attendee1" --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
+# 2. Scheduled drop at maximum speed (detail-page pre-lock + multi-ticket smart atomic combo)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "看台680元" --users "Attendee1,Attendee2,Attendee3" --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
 
-# 3. Restock watch mode (press Ctrl+C anytime to exit cleanly)
+# 3. SKU standby drop (stay on SKU page: -300ms Recents onResume refresh + 600ms detail-page fallback)
+uv run damai-buy --artist "<ARTIST>" --city "<CITY>" --date "2026-12-31" --price "看台680元" --users "Attendee1,Attendee2,Attendee3" --sku-standby --standby-fallback-ms 600 --blind-turbo --preset-users --start-time "2026-12-01 12:00:00" --lead-ms 80
+
+# 4. Restock watch mode (press Ctrl+C anytime to exit cleanly)
 uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 ```
 
 | Extra Flag | When to Use |
 | :--- | :--- |
-| `--blind-turbo` | Fastest mode after running `--dry-run` or `damai-calibrate` once (atomic `tier -> confirm` combo tap) |
+| `--blind-turbo` | Fastest mode after `--dry-run` / `damai-calibrate`: multi-ticket smart atomic combo (`[tier -> + × N -> confirm]` or preset direct confirm) + first-frame submit |
 | `--preset-users` | You already pre-selected the attendee in Damai's 抢票攻略 on the phone |
+| `--sku-standby` | Stay on the SKU sheet: pre-switches to Android Recents `-300 ms` before drop (`onPause`), snaps back at drop time to trigger `onResume()` hot refresh, and auto-falls back to detail page if still locked (tune with `--standby-fallback-ms`) |
 | `--strict-price` | Re-enable bottom `tv_price` readback verification after tapping a tier (slower by `200–450 ms`) |
 | `--tap-ms <N>` | Override minimum inter-tap pacing in milliseconds (`50` default turbo / `35` blind-turbo) |
 

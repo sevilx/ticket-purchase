@@ -145,6 +145,17 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset-users", action="store_true", help="信任大麦“抢票攻略”已预选观演人，进确认页跳过核对直击提交")
     parser.add_argument("--strict-price", action="store_true", help="强制恢复底部 tv_price 严格回读核价（默认跳过回读立省200~450ms）")
     parser.add_argument("--tap-ms", type=int, help="自定义连续点击基础间隔（毫秒，默认极速50ms / 盲打35ms）", default=None)
+    parser.add_argument(
+        "--sku-standby",
+        action="store_true",
+        help="选票页零点守点刷新模式：停在选票页等待倒计时，到点原地触发刷新秒选确认；超时自动退回详情页兜底",
+    )
+    parser.add_argument(
+        "--standby-fallback-ms",
+        type=int,
+        help="选票页守点原地刷新超时回退详情页阈值（毫秒，默认 750）",
+        default=None,
+    )
     parser.add_argument("--calibration-file", help="指定预校准档案文件路径", default=None)
     args = parser.parse_args(argv)
 
@@ -194,16 +205,21 @@ def main_buy(argv: list[str] | None = None) -> int:
         if args.tap_ms is not None:
             cfg.min_tap_interval_ms = args.tap_ms
             cfg.blind_tap_interval_ms = args.tap_ms
+        if args.sku_standby:
+            cfg.sku_standby = True
+        if args.standby_fallback_ms is not None:
+            cfg.sku_standby_fallback_ms = args.standby_fallback_ms
         if args.calibration_file is not None:
             cfg.calibration_path = args.calibration_file
         cfg.validate()
 
         mode_label = "盲打极速档" if cfg.blind_turbo else ("极速流水线" if cfg.turbo_mode else "标准模式")
+        standby_label = f"开启(兜底{cfg.sku_standby_fallback_ms}ms)" if cfg.sku_standby else "关闭"
         print(
             f"🎫 任务配置：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '不限'} | "
             f"日期={cfg.date or '不限'} | 票档={cfg.price or f'index={cfg.price_index}'} | "
             f"观演人={','.join(cfg.users)} ({cfg.effective_ticket_count}张) | "
-            f"模式={mode_label} | 预选观演人={'开启' if cfg.preset_users else '关闭'} | "
+            f"模式={mode_label} | 选票守点={standby_label} | 预选观演人={'开启' if cfg.preset_users else '关闭'} | "
             f"严格核价={'开启' if cfg.strict_price_verify else '关闭'} | "
             f"回流监控={'开启' if cfg.watch_mode else '关闭'} | "
             f"演练模式={'是' if cfg.dry_run else '否'}"

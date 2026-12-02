@@ -155,6 +155,8 @@ class TicketConfig:
     humanize_tap: bool = True
     min_tap_interval_ms: int = 50
     blind_tap_interval_ms: int = 35
+    sku_standby: bool = False
+    sku_standby_fallback_ms: int = 750
     calibration_path: str | None = None
     sound_alert: bool = True
     watch_mode: bool = False
@@ -220,6 +222,9 @@ class TicketConfig:
         if not (0 <= self.blind_tap_interval_ms <= 1000):
             raise ValueError("配置错误：blind_tap_interval_ms 必须在 0 到 1000 毫秒之间。")
 
+        if not (150 <= self.sku_standby_fallback_ms <= 5000):
+            raise ValueError("配置错误：sku_standby_fallback_ms 必须在 150 到 5000 毫秒之间。")
+
         if self.watch_interval_sec < 0.5:
             raise ValueError("配置错误：watch_interval_sec 不能小于 0.5 秒，避免高频刷新触发风控。")
 
@@ -272,6 +277,8 @@ class TicketConfig:
             humanize_tap=bool(raw.get("humanize_tap", True)),
             min_tap_interval_ms=int(raw.get("min_tap_interval_ms", 50)),
             blind_tap_interval_ms=int(raw.get("blind_tap_interval_ms", 35)),
+            sku_standby=bool(raw.get("sku_standby", False)),
+            sku_standby_fallback_ms=int(raw.get("sku_standby_fallback_ms", 750)),
             calibration_path=_opt_str(raw.get("calibration_path")),
             sound_alert=bool(raw.get("sound_alert", True)),
             watch_mode=bool(raw.get("watch_mode", False)),

@@ -228,12 +228,122 @@ def get_selected_bottom_price(nodes: list[UiNode]) -> float | None:
     return None
 
 
-def get_show_title(nodes: list[UiNode]) -> str:
-    """提取当前演出标题 `cn.damai:id/tv_title`。"""
+def get_selected_ticket_count(nodes: list[UiNode]) -> int:
+    """
+    识别选票页当前已选购买张数（用于大麦“抢票攻略”已预填 3 张时跳过加号，或精准计算加号点击次数）：
+    1. 优先读取数量控件 `cn.damai:id/tv_num` / `et_num` / `tv_buy_num` / `sku_num_tv` 内的整数；
+    2. 其次查找加号按钮 `cn.damai:id/img_jia` 同一水平行左侧紧邻的纯数字文本节点（1~20）；
+    3. 未识别到时默认安全返回 1。
+    """
+    num_rids = ("cn.damai:id/tv_num", "cn.damai:id/et_num", "cn.damai:id/tv_buy_num", "cn.damai:id/sku_num_tv")
     for n in nodes:
-        if n.resource_id == "cn.damai:id/tv_title" and n.combined_text:
-            return n.combined_text
+        if _is_system_ui(n):
+            continue
+        if n.resource_id in num_rids:
+            m = re.fullmatch(r"\s*(\d{1,2})\s*", n.combined_text)
+            if m:
+                val = int(m.group(1))
+                if 1 <= val <= 20:
+                    return val
+
+    plus_node = next(
+        (n for n in nodes if not _is_system_ui(n) and n.resource_id == "cn.damai:id/img_jia" and n.center is not None),
+        None,
+    )
+    if plus_node is not None and plus_node.center is not None:
+        px, py = plus_node.center
+        best_dx = 9999
+        best_qty: int | None = None
+        for n in nodes:
+            if _is_system_ui(n) or n.center is None:
+                continue
+            m = re.fullmatch(r"\s*(\d{1,2})\s*", n.combined_text)
+            if not m:
+                continue
+            val = int(m.group(1))
+            if not (1 <= val <= 20):
+                continue
+            nx, ny = n.center
+            if abs(ny - py) <= 60 and 0 < (px - nx) <= 180 and (px - nx) < best_dx:
+                best_dx = px - nx
+                best_qty = val
+        if best_qty is not None:
+            return best_qty
+
+    return 1
+
+
+def get_show_title(nodes: list[UiNode]) -> str:
+    """提取当前演出标题（兼容选票页 `tv_title` 与详情页 `info_v2_title_tv1`）。"""
+    for rid in ("cn.damai:id/tv_title", "cn.damai:id/info_v2_title_tv1"):
+        for n in nodes:
+            if n.resource_id == rid and n.combined_text:
+                return n.combined_text
     return ""
+
+
+# 预约态页面与按钮特征关键词（未进入可下单购票态）
+RESERVE_MODE_MARKERS = ("预约想看票档", "取消预约", "预约抢票", "即将开抢", "开抢提醒")
+
+
+def is_sku_in_reserve_mode(nodes: list[UiNode]) -> bool:
+    """
+    判断当前选票页是否仍处于“预约想看票档/取消预约/未解锁”状态（非可下单购票态）：
+    1. 非系统栏聚合文本出现预约态特征词；
+    2. 或底部主确认按钮包含“预约/缺货/即将开抢”或处于禁用状态；
+    3. 或所有票档子节点均带有“可预约”标记。
+    """
+    app_nodes = [n for n in nodes if not _is_system_ui(n)]
+    all_texts = " | ".join(n.combined_text for n in app_nodes if n.combined_text)
+    if any(marker in all_texts for marker in RESERVE_MODE_MARKERS):
+        return True
+
+    for n in app_nodes:
+        is_confirm_btn = n.resource_id in ("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy") or (
+            n.text.strip() in ("确定", "立即购买", "去结算", "取消预约")
+            or n.content_desc.strip() in ("确定", "立即购买", "去结算", "取消预约")
+        )
+        if is_confirm_btn:
+            btn_txt = f"{n.combined_text} {n.subtree_text}".strip()
+            if not n.enabled or any(kw in btn_txt for kw in ("预约", "缺货", "即将开抢")):
+                return True
+
+    prices = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+    if prices and all("可预约" in p.subtree_text for p in prices):
+        return True
+    return False
+
+
+def is_sku_unlocked_for_purchase(nodes: list[UiNode]) -> UiNode | None:
+    """
+    严格正向白名单校验选票页是否已真正解锁为“可下单购票态”：
+    1. 不得命中任何预约态特征；
+    2. 票档容器已渲染且包含至少 1 个非“可预约”票档（过滤切场加载/重绘空帧）；
+    3. 底部确认按钮自身或子树明确显示“确定 / 立即购买 / 立即预订 / 去结算”（绝不仅凭空 resource-id 误判）。
+    满足时返回该确认按钮节点，否则返回 None。
+    """
+    if is_sku_in_reserve_mode(nodes):
+        return None
+    prices = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+    if not prices or all("可预约" in p.subtree_text for p in prices):
+        return None
+
+    app_nodes = [n for n in nodes if not _is_system_ui(n)]
+    buy_markers = ("确定", "立即购买", "立即预订", "去结算")
+    for n in app_nodes:
+        if not n.enabled or n.bounds is None:
+            continue
+        is_candidate = n.resource_id in ("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy") or (
+            n.text.strip() in buy_markers or n.content_desc.strip() in buy_markers
+        )
+        if not is_candidate:
+            continue
+        btn_txt = f"{n.combined_text} {n.subtree_text}".strip()
+        if any(m in btn_txt for m in buy_markers) and not any(
+            bad in btn_txt for bad in ("预约", "缺货", "即将开抢")
+        ):
+            return n
+    return None
 
 
 def build_date_patterns(date_str: str) -> list[str]:
@@ -355,7 +465,13 @@ def find_fallback_date_node(
         for item in available:
             if item.index == date_index:
                 return item, f"按 date_index={date_index} 选中隐藏文本场次"
-        if 0 <= date_index < len(items) and not items[date_index].is_unavailable:
+        # 仅当 XML 未提供有效递增 index（如全部同为 0）时才回退列表下标，严防顶部隐藏导致 items[0] 错指 idx=3
+        if (
+            min(n.index for n in items) == 0
+            and len({n.index for n in items}) <= 1
+            and 0 <= date_index < len(items)
+            and not items[date_index].is_unavailable
+        ):
             return items[date_index], f"按顺序位置 date_index={date_index} 选中隐藏文本场次"
         return None, f"配置的 date_index={date_index} 在可用场次中不存在或已售罄。"
 

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from damai_appium.matcher import (
     find_best_price_node,
     get_container_clickable_items,
     get_show_title,
+    get_viewport_size,
     parse_hierarchy_xml,
 )
 from damai_appium.vision import capture_screenshot, enrich_container_nodes_with_ocr, ocr_recognize_nodes
@@ -63,6 +65,7 @@ class CalibrationProfile:
     buy_xy: tuple[int, int] | None = None
     date_xy: tuple[int, int] | None = None
     price_xy: tuple[int, int] | None = None
+    plus_xy: tuple[int, int] | None = None
     confirm_xy: tuple[int, int] | None = None
     user_xy: tuple[int, int] | None = None
     submit_xy: tuple[int, int] | None = None
@@ -71,7 +74,7 @@ class CalibrationProfile:
     def to_dict(self) -> dict[str, Any]:
         """序列化为可安全写入 JSON 的字典。"""
         data = asdict(self)
-        for key in ("buy_xy", "date_xy", "price_xy", "confirm_xy", "user_xy", "submit_xy"):
+        for key in ("buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy"):
             if data[key] is not None:
                 data[key] = [int(data[key][0]), int(data[key][1])]
         return data
@@ -90,6 +93,7 @@ class CalibrationProfile:
             buy_xy=_normalize_xy(data.get("buy_xy")),
             date_xy=_normalize_xy(data.get("date_xy")),
             price_xy=_normalize_xy(data.get("price_xy")),
+            plus_xy=_normalize_xy(data.get("plus_xy")),
             confirm_xy=_normalize_xy(data.get("confirm_xy")),
             user_xy=_normalize_xy(data.get("user_xy")),
             submit_xy=_normalize_xy(data.get("submit_xy")),
@@ -143,7 +147,7 @@ def merge_calibration_profile(
         val = getattr(incoming, attr)
         if val:
             setattr(merged, attr, val)
-    for attr in ("date_index", "price_index", "buy_xy", "date_xy", "price_xy", "confirm_xy", "user_xy", "submit_xy"):
+    for attr in ("date_index", "price_index", "buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy"):
         val = getattr(incoming, attr)
         if val is not None:
             setattr(merged, attr, val)
@@ -342,16 +346,38 @@ def run_calibrate(
 
         work_nodes = nodes
         if perform_items:
-            if need_ocr_dates and shot is not None:
-                ocr_dates = ocr_recognize_nodes(drv, perform_items, screenshot_img=shot, fast_rec_first=False)
-                work_nodes = enrich_container_nodes_with_ocr(work_nodes, ocr_dates, DEFAULT_PERFORM_CONTAINER_ID)
-                for idx_k, txt in sorted(ocr_dates.items()):
-                    print(f"  [场次 index={idx_k}] {txt}")
-            date_node = find_best_date_node(work_nodes, eff_date) if eff_date else None
-            if date_node is None and eff_date_index is not None:
-                date_node = find_best_date_node(work_nodes, "", date_index=eff_date_index) if False else next(
-                    (n for n in perform_items if n.index == eff_date_index), None
-                )
+            def _scan_perform_in_cur_frame(cur_nodes: list[UiNode], cur_items: list[UiNode], cur_shot: Any | None) -> tuple[list[UiNode], UiNode | None]:
+                wn = cur_nodes
+                full_items = [n for n in cur_items if n.bounds is not None and (n.bounds[3] - n.bounds[1]) >= 80]
+                if full_items and all(not n.combined_text for n in full_items) and cur_shot is not None:
+                    ocr_dates = ocr_recognize_nodes(drv, full_items, screenshot_img=cur_shot, fast_rec_first=False)
+                    wn = enrich_container_nodes_with_ocr(wn, ocr_dates, DEFAULT_PERFORM_CONTAINER_ID)
+                    for idx_k, txt in sorted(ocr_dates.items()):
+                        print(f"  [场次 index={idx_k}] {txt}")
+                dn = find_best_date_node(wn, eff_date) if eff_date else None
+                if dn is None and eff_date_index is not None:
+                    dn = next((n for n in cur_items if n.index == eff_date_index), None)
+                return wn, dn
+
+            work_nodes, date_node = _scan_perform_in_cur_frame(work_nodes, perform_items, shot)
+            for _ in range(2):
+                if date_node is not None:
+                    break
+                if min(n.index for n in perform_items) == 0:
+                    break
+                vw, vh = get_viewport_size(nodes)
+                if vw <= 0 or vh <= 0:
+                    vw, vh = 1216, 2640
+                if hasattr(drv, "swipe"):
+                    drv.swipe(vw // 2, max(280, int(vh * 0.30)), vw // 2, min(vh - 200, int(vh * 0.78)), duration=0.12)
+                    time.sleep(0.16)
+                    nodes = parse_hierarchy_xml(fast_dump_hierarchy(drv))
+                    perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+                    price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+                    shot = capture_screenshot(drv)
+                    work_nodes, date_node = _scan_perform_in_cur_frame(nodes, perform_items, shot)
+                else:
+                    break
             if date_node is None and len(perform_items) == 1:
                 date_node = perform_items[0]
             if date_node is not None:
@@ -374,6 +400,11 @@ def run_calibrate(
                 profile.price_index = price_node.index
                 profile.price_xy = price_node.center
                 print(f"  ✓ 已锁定目标票档：price_index={price_node.index}, price_xy={price_node.center}")
+
+        plus_btn = _pick_first(nodes, resource_ids=("cn.damai:id/img_jia",), texts=("+", "＋"))
+        if plus_btn and plus_btn.center:
+            profile.plus_xy = plus_btn.center
+            print(f"  ✓ 已记录数量加号坐标 plus_xy={plus_btn.center}")
 
         confirm_btn = _pick_first(
             nodes,

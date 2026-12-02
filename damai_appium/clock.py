@@ -167,20 +167,26 @@ class ServerClock:
         lead_time_ms: int = 80,
         resync_before_sec: float = 15.0,
         on_tick: Callable[[float], None] | None = None,
+        prewarm_callbacks: list[tuple[float, Callable[[], None]]] | None = None,
+        pre_trigger_ms: float = 0.0,
+        on_pre_trigger: Callable[[], None] | None = None,
     ) -> float:
         """
         高精度等待至 `target_dt - lead_time_ms`。
 
         策略：
         1. 若剩余 > resync_before_sec，分段睡眠并在距开抢 ~15s 时执行一次临门再校时；
-        2. 距目标 > 60ms 时用 sleep 让出 CPU；
-        3. 最后 50ms 改用单调时钟紧致自旋，保证触发抖动 <1ms。
+        2. 支持在开抢前指定秒数触发保活（prewarm_callbacks）及最后 pre_trigger_ms 毫秒预触发（如预切最近任务）；
+        3. 最后 <=60ms 改用单调时钟紧致自旋，保证触发抖动 <1ms。
 
         Returns:
             实际触发瞬间的服务器时间相对目标点（含提前量）的偏差毫秒数。
         """
         trigger_server_ms = target_dt.timestamp() * 1000.0 - float(lead_time_ms)
         did_resync = False
+        did_pre_trigger = False
+        fired_prewarms: set[int] = set()
+        sorted_prewarms = sorted(prewarm_callbacks or [], key=lambda item: -item[0])
         last_tick_mono = 0.0
 
         while True:
@@ -204,18 +210,46 @@ class ServerClock:
                     pass
                 continue
 
+            # 开抢前指定时间窗口触发网络/ADB 通道保活
+            for idx, (sec_mark, cb) in enumerate(sorted_prewarms):
+                if idx not in fired_prewarms and remaining_sec <= sec_mark:
+                    fired_prewarms.add(idx)
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+
+            # 毫秒级预触发回调（例如 -300ms 预切最近任务触发 onPause）
+            if not did_pre_trigger and pre_trigger_ms > 0 and on_pre_trigger is not None and remaining_ms <= pre_trigger_ms:
+                did_pre_trigger = True
+                try:
+                    on_pre_trigger()
+                except Exception:
+                    pass
+                continue
+
             if on_tick is not None and (self._mono() - last_tick_mono >= 5.0 or remaining_sec <= 5.0):
                 if remaining_sec > 0.2:
                     on_tick(remaining_sec)
                     last_tick_mono = self._mono()
 
-            if remaining_ms > 60.0:
-                # 留出 50ms 给最后自旋窗口，其余用 sleep 让出 CPU
-                sleep_sec = min((remaining_ms - 50.0) / 1000.0, 5.0)
+            # 计算下次最早需要唤醒的里程碑边界（避免 sleep 跨过保活点或预触发点）
+            next_stop_ms = 50.0
+            if not did_pre_trigger and pre_trigger_ms > 0 and on_pre_trigger is not None:
+                next_stop_ms = max(next_stop_ms, pre_trigger_ms)
+            for idx, (sec_mark, _) in enumerate(sorted_prewarms):
+                if idx not in fired_prewarms:
+                    next_stop_ms = max(next_stop_ms, sec_mark * 1000.0)
+
+            if remaining_ms > max(60.0, next_stop_ms + 15.0):
+                sleep_sec = min((remaining_ms - next_stop_ms) / 1000.0, 5.0)
+                self._sleep(max(0.005, sleep_sec))
+            elif remaining_ms > 60.0 and not (not did_pre_trigger and pre_trigger_ms > 0 and remaining_ms <= pre_trigger_ms + 25.0):
+                sleep_sec = min((remaining_ms - 50.0) / 1000.0, 0.25)
                 self._sleep(max(0.005, sleep_sec))
             elif self._sleep is not time.sleep:
                 # 兼容注入的 mock sleep 函数（推进模拟时钟）
                 self._sleep(max(0.001, remaining_ms / 1000.0))
             else:
-                # 最后 <= 60ms 使用真实单调时钟紧致自旋，触发误差 < 1ms
+                # 最后紧致窗口使用真实单调时钟自旋，触发误差 < 1ms
                 pass
