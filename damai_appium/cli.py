@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
+from typing import TextIO
 
 from damai_appium.bot import DamaiU2Bot
 from damai_appium.calibration import DEFAULT_CALIBRATION_PATH, run_calibrate
@@ -33,6 +35,37 @@ def _ensure_utf8_stdio() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+class _TeeTextIO:
+    """同时向原控制台流与 UTF-8 日志文件双写输出，彻底摆脱 PowerShell 管道重定向乱码。"""
+
+    def __init__(self, primary: TextIO, mirror: TextIO) -> None:
+        self._primary = primary
+        self._mirror = mirror
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._primary, "encoding", "utf-8")
+
+    def isatty(self) -> bool:
+        fn = getattr(self._primary, "isatty", None)
+        return bool(fn()) if callable(fn) else False
+
+    def write(self, data: str) -> int:
+        written = self._primary.write(data)
+        try:
+            self._mirror.write(data)
+        except Exception:
+            pass
+        return written
+
+    def flush(self) -> None:
+        self._primary.flush()
+        try:
+            self._mirror.flush()
+        except Exception:
+            pass
 
 
 def main_check(argv: list[str] | None = None) -> int:
@@ -201,9 +234,23 @@ def main_buy(argv: list[str] | None = None) -> int:
         default=None,
     )
     parser.add_argument("--calibration-file", help="指定预校准档案文件路径", default=None)
+    parser.add_argument(
+        "--log-file",
+        help="同时将完整运行日志以 UTF-8 写入指定文件（替代 PowerShell Tee-Object，彻底避免乱码）",
+        default=None,
+    )
     args = parser.parse_args(argv)
 
+    log_fp: TextIO | None = None
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
     try:
+        if args.log_file:
+            log_path = Path(args.log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fp = log_path.open("w", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdout = _TeeTextIO(orig_stdout, log_fp)  # type: ignore[assignment]
+            sys.stderr = _TeeTextIO(orig_stderr, log_fp)  # type: ignore[assignment]
+
         cfg = load_config(args.config)
         if args.serial:
             cfg.device_serial = args.serial
@@ -285,3 +332,16 @@ def main_buy(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"❌ 启动失败：{exc}", file=sys.stderr)
         return 1
+    finally:
+        if log_fp is not None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            try:
+                log_fp.close()
+            except Exception:
+                pass

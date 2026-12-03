@@ -4316,5 +4316,25 @@ def test_default_sku_standby_enabled_600ms_and_no_standby_flag(monkeypatch):
     assert captured["cfg"].sku_standby is False
 
 
+def test_cli_buy_log_file_writes_utf8_cleanly(tmp_path, monkeypatch):
+    """验证 --log-file 参数以 UTF-8 双写完整任务日志，无需依赖 PowerShell 管道重定向。"""
+    class StubBot:
+        def __init__(self, _c, **_kw):
+            pass
+
+        def run(self):
+            print("  -> [+12.3ms] 中文步骤与 emoji 🎫✅")
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+    log_path = tmp_path / "logs" / "run_utf8.log"
+    assert cli.main_buy(["--artist", "汪苏泷", "--price", "看台680元", "--log-file", str(log_path)]) == 0
+    assert log_path.exists()
+    content = log_path.read_text(encoding="utf-8")
+    assert "🎫 任务配置：表演者=汪苏泷" in content
+    assert "[+12.3ms] 中文步骤与 emoji 🎫✅" in content
+
+
+
 
 
