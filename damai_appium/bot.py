@@ -153,6 +153,8 @@ class DamaiU2Bot:
         self._sku_confirm_sent_mono: float | None = None
         self._run_exec_mono: float | None = None
         self._first_failure_dumped: bool = False
+        self._just_triggered_schedule: bool = False
+        self._is_watch_followup_round: bool = False
 
     def _ensure_activity_watcher(self) -> Any | None:
         """在真机极速模式（或测试注入）下启动常驻 logcat 事件监听器，失败静默降级。"""
@@ -929,7 +931,7 @@ class DamaiU2Bot:
             ev = watcher.wait_for(
                 ("NcovSkuActivity", "cn.damai"),
                 kinds=("resumed",),
-                timeout=0.35,
+                timeout=0.08,
                 since=watch_since,
             )
             if ev is not None:
@@ -938,17 +940,19 @@ class DamaiU2Bot:
                 xml_str = fast_dump_hierarchy(drv)
                 self._last_xml = xml_str
                 if f'package="{self.config.package_name}"' in xml_str:
+                    self._cached_initial_xml = xml_str
                     returned = True
 
         if not returned:
             is_live = self._sleep is time.sleep
-            check_rounds = 6 if is_live else 2
-            for _ in range(check_rounds):
-                if is_live:
-                    self._sleep(0.045)
+            check_rounds = 10 if is_live else 2
+            for chk_idx in range(check_rounds):
+                if is_live and chk_idx > 0:
+                    self._sleep(0.015)
                 xml_str = fast_dump_hierarchy(drv)
                 self._last_xml = xml_str
                 if f'package="{self.config.package_name}"' in xml_str:
+                    self._cached_initial_xml = xml_str
                     returned = True
                     break
         if not returned and hasattr(drv, "app_start"):
@@ -968,6 +972,7 @@ class DamaiU2Bot:
         local_trigger_ts = target_dt.timestamp() - (self.config.lead_time_ms / 1000.0)
         if local_trigger_ts <= self._time():
             self._start_time_triggered = True
+            self._just_triggered_schedule = False
             return
 
         self._maybe_warmup_ocr()
@@ -1054,6 +1059,7 @@ class DamaiU2Bot:
                 )
             self._cached_initial_xml = ""
             self._start_time_triggered = True
+            self._just_triggered_schedule = True
             print(f"⚡ 准点触发（已提前 {effective_lead_ms}ms 抢跑）！", flush=True)
             return
 
@@ -1066,6 +1072,7 @@ class DamaiU2Bot:
             if remaining <= 0:
                 self._cached_initial_xml = ""
                 self._start_time_triggered = True
+                self._just_triggered_schedule = True
                 print("⏰ 已到达开抢时间，立即执行！", flush=True)
                 return
             for mark in (5.0, 2.0):
@@ -1234,7 +1241,7 @@ class DamaiU2Bot:
         is_live = self._sleep is time.sleep
         max_loops = 40 if is_live else 12
         for idx in range(max_loops):
-            nodes = self._dump_nodes()
+            nodes = self._dump_nodes(use_cached=(idx == 0 and bool(self._cached_initial_xml)))
             state = self._guard_manual_intervention(nodes, steps, metrics)
             if state == PageState.PAYMENT_PAGE:
                 play_payment_alert(self.config.sound_alert)
@@ -1323,7 +1330,8 @@ class DamaiU2Bot:
         t_start = self._mono()
 
         # 若开启选票页守点且开抢时本就在 SKU_SELECT_PAGE（或 -300ms 预切后刚触发切回），先走热刷新 + 超时回退兜底
-        if self.config.sku_standby:
+        # 回流监控第 2 轮起禁止再次触发选票页切后台守点，避免重复切出大麦耗时
+        if self.config.sku_standby and not self._is_watch_followup_round:
             if self._standby_recents_pre_switched:
                 early_res, fallback_to_detail = self._step_sku_standby_refresh_or_fallback(steps, metrics)
                 if early_res is not None:
@@ -1351,13 +1359,13 @@ class DamaiU2Bot:
                     if self._last_xml and not self._cached_initial_xml:
                         self._cached_initial_xml = self._last_xml
 
-        # 若已预锁定或有校准坐标，在定时到达后零 dump 延迟瞬击一次（接入 logcat 零轮询唤醒）
+        # 若已预锁定或有校准坐标，仅在刚准点触发开抢的当轮执行零 dump 延迟瞬击（回流第 2 轮起禁止盲打详情页）
         hot_xy = (
             self._prelocked_buy_node.center
             if self._prelocked_buy_node is not None
             else (self._cal_profile.buy_xy if self.config.blind_turbo and self._cal_profile else None)
         )
-        if hot_xy is not None and self.config.start_time and not self._standby_armed_on_sku:
+        if hot_xy is not None and self._just_triggered_schedule and not self._standby_armed_on_sku:
             watcher = self._ensure_activity_watcher()
             watch_since = watcher.now() if watcher is not None else None
             self._tap_calibrated_xy(hot_xy)
@@ -2328,6 +2336,65 @@ class DamaiU2Bot:
             return True
         return False
 
+    def _select_missing_users(
+        self,
+        drv: Any,
+        nodes: list[UiNode],
+        steps: list[str],
+        metrics: dict[str, Any],
+        *,
+        fail_on_missing: bool,
+        label_prefix: str = "",
+        rescue_mode: bool = False,
+    ) -> tuple[list[UiNode], int, RunResult | None]:
+        """遍历配置观演人并仅勾选尚未选中的复选框（严格防反选）。"""
+        selected_count = 0
+        swiped_once = False
+        for user_name in self.config.users:
+            user_node = self._find_first_node(nodes, texts=(user_name,), text_contains=(user_name,))
+            if user_node is None and not swiped_once:
+                swiped_once = True
+                try:
+                    drv.swipe_ext("up", scale=0.35)
+                    self._sleep(0.15 if rescue_mode else 0.25)
+                    nodes = self._dump_nodes()
+                except Exception:
+                    pass
+                user_node = self._find_first_node(nodes, texts=(user_name,), text_contains=(user_name,))
+
+            if user_node is None:
+                if fail_on_missing:
+                    return (
+                        nodes,
+                        selected_count,
+                        RunResult(
+                            status=RunStatus.FAILED,
+                            message=f"在确认订单页未找到观演人 '{user_name}'，请确认已在大麦 App 提前添加实名观演人。",
+                            steps=steps,
+                            metrics=metrics,
+                        ),
+                    )
+                continue
+
+            is_checked, click_target = find_attendee_checkbox_state(nodes, user_node)
+            if not rescue_mode and user_node.center is not None and "user_xy" not in self._recorded_cal:
+                self._recorded_cal["user_xy"] = (
+                    click_target.center
+                    if click_target is not None and click_target.center is not None
+                    else user_node.center
+                )
+            if is_checked:
+                if not rescue_mode:
+                    self._record_step(steps, f"观演人已预选跳过（防反选）：{user_name}")
+            else:
+                target = click_target or user_node
+                self._click_node(target)
+                selected_count += 1
+                if not self.config.turbo_mode and not rescue_mode:
+                    self._sleep(0.15)
+                self._record_step(steps, f"{label_prefix}勾选观演人：{user_name}")
+        return nodes, selected_count, None
+
     def _step_select_users_and_commit(
         self,
         steps: list[str],
@@ -2417,43 +2484,21 @@ class DamaiU2Bot:
                 metrics=metrics,
             )
 
-        # 勾选观演人（开启 preset_users 时跳过查找与勾选，直冲提交）
+        # 勾选观演人（开启 preset_users 时首轮直冲提交，若连撞退避仍卡确认页则自动触发补选救援）
         if self.config.preset_users:
             self._record_step(steps, "跳过观演人勾选（preset_users=true，信任大麦预选）")
         else:
-            for user_name in self.config.users:
-                user_node = self._find_first_node(nodes, texts=(user_name,), text_contains=(user_name,))
-                if user_node is None:
-                    try:
-                        drv.swipe_ext("up", scale=0.35)
-                        self._sleep(0.25)
-                        nodes = self._dump_nodes()
-                    except Exception:
-                        pass
-                    user_node = self._find_first_node(nodes, texts=(user_name,), text_contains=(user_name,))
-
-                if user_node is None:
-                    return RunResult(
-                        status=RunStatus.FAILED,
-                        message=f"在确认订单页未找到观演人 '{user_name}'，请确认已在大麦 App 提前添加实名观演人。",
-                        steps=steps,
-                        metrics=metrics,
-                    )
-                is_checked, click_target = find_attendee_checkbox_state(nodes, user_node)
-                if user_node.center is not None and "user_xy" not in self._recorded_cal:
-                    self._recorded_cal["user_xy"] = (
-                        click_target.center
-                        if click_target is not None and click_target.center is not None
-                        else user_node.center
-                    )
-                if is_checked:
-                    self._record_step(steps, f"观演人已预选跳过（防反选）：{user_name}")
-                else:
-                    target = click_target or user_node
-                    self._click_node(target)
-                    if not self.config.turbo_mode:
-                        self._sleep(0.15)
-                    self._record_step(steps, f"勾选观演人：{user_name}")
+            nodes, _, early_fail = self._select_missing_users(
+                drv,
+                nodes,
+                steps,
+                metrics,
+                fail_on_missing=True,
+                label_prefix="",
+                rescue_mode=False,
+            )
+            if early_fail is not None:
+                return early_fail
 
         # 记录提交按钮坐标供离线校准增量落盘（即使处于 dry_run 也可提前记录 submit_xy）
         if not metrics.get("order_fast_commit"):
@@ -2510,6 +2555,7 @@ class DamaiU2Bot:
         submit_watch_since = watcher.now() if watcher is not None else None
         last_submit_mono = self._mono()
         next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+        rescued_preset_users = False
 
         while self._time() < pay_deadline:
             if watcher is not None:
@@ -2588,6 +2634,47 @@ class DamaiU2Bot:
                             steps=steps,
                             metrics=metrics,
                         )
+
+                # 开启 preset_users 时若连撞两次 Toast 退避补点仍卡确认页且无拥堵弹窗，检查并自动补选漏勾观演人
+                if (
+                    self.config.preset_users
+                    and not rescued_preset_users
+                    and int(metrics.get("toast_submit_retries", 0)) >= 2
+                    and self.config.users
+                ):
+                    rescued_preset_users = True
+                    nodes, rescued_count, _ = self._select_missing_users(
+                        drv,
+                        nodes,
+                        steps,
+                        metrics,
+                        fail_on_missing=False,
+                        label_prefix="[预设观演人补救] 自动",
+                        rescue_mode=True,
+                    )
+                    if rescued_count > 0:
+                        metrics["preset_users_rescued"] = True
+                        metrics["preset_users_rescued_count"] = rescued_count
+                        latest_nodes = self._dump_nodes()
+                        retry_submit = self._find_submit_button(latest_nodes)
+                        if retry_submit is not None:
+                            self._click_node(retry_submit)
+                            last_submit_mono = self._mono()
+                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                            self._record_step(
+                                steps,
+                                f"[预设观演人补救] 已补选 {rescued_count} 人并立即重击提交：{retry_submit.combined_text}",
+                            )
+                            continue
+                        if self.config.blind_turbo and self._cal_profile and self._cal_profile.submit_xy:
+                            self._tap_calibrated_xy(self._cal_profile.submit_xy)
+                            last_submit_mono = self._mono()
+                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                            self._record_step(
+                                steps,
+                                f"[预设观演人补救] 已补选 {rescued_count} 人并盲打重击提交：{self._cal_profile.submit_xy}",
+                            )
+                            continue
 
                 now_mono = self._mono()
                 if (now_mono - last_submit_mono) >= next_retry_wait_sec:
@@ -2670,12 +2757,29 @@ class DamaiU2Bot:
     def _refresh_for_restock(self) -> None:
         """
         回流监控退回详情页刷新库存：
-        若当前停在选票页，优先点击左上角返回按钮（`cn.damai:id/title_back_btn`），
-        未找到则返回按键，促使大麦重新拉取最新余票状态。
+        1. 若当前停在拥堵弹窗（CONGESTION_DIALOG），优先点击“返回重新选购”或取消按钮消除；
+        2. 若当前停在选票页或确认订单页，优先点击返回按钮（`cn.damai:id/title_back_btn`）或返回键，促使大麦重新拉取最新余票状态；
+        3. 若已在详情页（DETAIL_PAGE）或首页/我的页（HOME_OR_MINE_PAGE），绝不执行 back 操作。
         """
         try:
             nodes = parse_hierarchy_xml(self._last_xml) if self._last_xml else self._dump_nodes()
-            if detect_page_state(nodes) == PageState.SKU_SELECT_PAGE:
+            state = detect_page_state(nodes)
+            if state == PageState.CONGESTION_DIALOG:
+                cancel_btn = self._find_first_node(
+                    nodes,
+                    resource_ids=("cn.damai:id/damai_theme_dialog_cancel_btn",),
+                    texts=("返回重新选购", "取消", "返回", "关闭"),
+                    text_contains=("返回重新选购", "重新选购"),
+                )
+                if cancel_btn is not None and self._click_node(cancel_btn):
+                    self._sleep(0.2)
+                    return
+                drv = self._ensure_driver()
+                if hasattr(drv, "press"):
+                    drv.press("back")
+                    self._sleep(0.2)
+                return
+            if state in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
                 back_btn = self._find_first_node(
                     nodes,
                     resource_ids=("cn.damai:id/title_back_btn",),
@@ -2707,40 +2811,44 @@ class DamaiU2Bot:
             flush=True,
         )
 
-        while True:
-            rounds += 1
-            res = self.run_once()
-            res.metrics["watch_rounds"] = rounds
-            if res.is_terminal_success:
-                self._print_performance_report(res)
-                print(f"🎉 [回流监控第 {rounds} 轮成功] {res.message}", flush=True)
-                return res
+        try:
+            while True:
+                rounds += 1
+                self._is_watch_followup_round = rounds >= 2
+                res = self.run_once()
+                res.metrics["watch_rounds"] = rounds
+                if res.is_terminal_success:
+                    self._print_performance_report(res)
+                    print(f"🎉 [回流监控第 {rounds} 轮成功] {res.message}", flush=True)
+                    return res
 
-            # 若配置了定时开抢（start_time），首轮开抢结束才真正进入回流监控计时，避免倒计时等待吃掉监控时长
-            if rounds == 1 and self.config.start_time:
-                watch_start = self._time()
+                # 若配置了定时开抢（start_time），首轮开抢结束才真正进入回流监控计时，避免倒计时等待吃掉监控时长
+                if rounds == 1 and self.config.start_time:
+                    watch_start = self._time()
 
-            elapsed_watch = self._time() - watch_start
-            if max_sec is not None and elapsed_watch >= max_sec:
-                return RunResult(
-                    status=RunStatus.SOLD_OUT,
-                    message=(
-                        f"已监控 {rounds} 轮（共 {elapsed_watch:.1f} 秒，达到最长监控时长），"
-                        "暂未监控到回流余票。"
-                    ),
-                    elapsed_seconds=round(elapsed_watch, 2),
-                    steps=res.steps,
-                    metrics=res.metrics,
+                elapsed_watch = self._time() - watch_start
+                if max_sec is not None and elapsed_watch >= max_sec:
+                    return RunResult(
+                        status=RunStatus.SOLD_OUT,
+                        message=(
+                            f"已监控 {rounds} 轮（共 {elapsed_watch:.1f} 秒，达到最长监控时长），"
+                            "暂未监控到回流余票。"
+                        ),
+                        elapsed_seconds=round(elapsed_watch, 2),
+                        steps=res.steps,
+                        metrics=res.metrics,
+                    )
+
+                self._refresh_for_restock()
+                delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
+                print(
+                    f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
+                    f"暂未放票，{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
+                    flush=True,
                 )
-
-            self._refresh_for_restock()
-            delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
-            print(
-                f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
-                f"暂未放票，{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
-                flush=True,
-            )
-            self._sleep(delay)
+                self._sleep(delay)
+        finally:
+            self._is_watch_followup_round = False
 
     def run_once(self) -> RunResult:
         """执行单轮完整抢票流程。"""
@@ -2758,6 +2866,7 @@ class DamaiU2Bot:
         self._standby_refreshed_nodes = None
         self._sku_confirm_sent_mono = None
         self._run_exec_mono = None
+        self._just_triggered_schedule = False
         try:
             drv = self._ensure_driver()
             self._cached_initial_xml = ensure_damai_foreground(drv, self.config.package_name) or ""
@@ -2812,6 +2921,7 @@ class DamaiU2Bot:
     def run(self) -> RunResult:
         """按配置执行抢票任务：watch_mode=True 进入回流监控，否则按 max_retries 执行。"""
         self._first_failure_dumped = False
+        self._is_watch_followup_round = False
         try:
             if self.config.watch_mode:
                 return self.watch_and_buy()

@@ -4335,6 +4335,301 @@ def test_cli_buy_log_file_writes_utf8_cleanly(tmp_path, monkeypatch):
     assert "[+12.3ms] 中文步骤与 emoji 🎫✅" in content
 
 
+def test_recents_return_uses_short_timeout_and_caches_frame_for_detail_fallback():
+    """验证切回大麦使用<=0.1s短等待并缓存首帧，遇到详情页直接复用零冗余抓帧快速回退。"""
+
+    class SpyWatcher:
+        running = True
+
+        def __init__(self):
+            self.wait_calls: list[float] = []
+
+        def start(self):
+            self.running = True
+
+        def now(self) -> float:
+            return 1.0
+
+        def wait_for(self, *_args, timeout: float = 0.0, **_kwargs):
+            self.wait_calls.append(timeout)
+            return SimpleNamespace(activity="NcovSkuActivity")
+
+        def has_seen(self, *_args, **_kwargs):
+            return None
+
+    detail_with_pkg = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="深圳" resource-id="" clickable="true" enabled="true" bounds="[80,400][240,460]" />
+        <node index="1" text="立即购买" resource-id="" clickable="true" enabled="true" bounds="[700,2350][1150,2500]" />
+      </node>
+    </hierarchy>"""
+
+    class CountDriver(FakeU2Driver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.dump_count = 0
+
+        def dump_hierarchy(self):
+            self.dump_count += 1
+            return super().dump_hierarchy()
+
+    drv = CountDriver([detail_with_pkg])
+    watcher = SpyWatcher()
+    bot = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            date="2026-12-31",
+            price="看台680元",
+            sku_standby=True,
+            sku_standby_fallback_ms=600,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv,
+        activity_watcher=watcher,
+        debug_dump_path=None,
+    )
+    bot._standby_recents_pre_switched = True
+    steps: list[str] = []
+    metrics: dict[str, object] = {}
+
+    early_res, fallback_to_detail = bot._step_sku_standby_refresh_or_fallback(steps, metrics)
+    assert early_res is None
+    assert fallback_to_detail is True
+    assert watcher.wait_calls and watcher.wait_calls[0] <= 0.1
+    assert drv.dump_count == 1
+    assert metrics.get("sku_standby_fallback") is True
+    assert bot._cached_initial_xml == detail_with_pkg
+
+
+def test_preset_users_rescues_only_unchecked_attendees_after_two_toast_retries():
+    """验证开启 --preset-users 后连撞两次提交退避仍停确认页时，仅补选漏勾观演人且绝不反选已勾人员。"""
+
+    def make_confirm_xml(fourth_checked: bool) -> str:
+        c4 = "true" if fourth_checked else "false"
+        return f"""<hierarchy rotation="0">
+          <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+            <node index="0" text="确认订单" clickable="false" enabled="true" bounds="[40,100][300,180]" />
+            <node index="1" text="Attendee1" clickable="true" enabled="true" bounds="[80,400][360,480]" />
+            <node index="2" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,400][1060,480]" />
+            <node index="3" text="Attendee2" clickable="true" enabled="true" bounds="[80,520][360,600]" />
+            <node index="4" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,520][1060,600]" />
+            <node index="5" text="Attendee3" clickable="true" enabled="true" bounds="[80,640][360,720]" />
+            <node index="6" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,640][1060,720]" />
+            <node index="7" text="Attendee4" clickable="true" enabled="true" bounds="[80,760][360,840]" />
+            <node index="8" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="{c4}" enabled="true" bounds="[980,760][1060,840]" />
+            <node index="9" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+          </node>
+        </hierarchy>"""
+
+    unchecked_xml = make_confirm_xml(False)
+    checked_xml = make_confirm_xml(True)
+
+    clock_t = {"v": 200.0}
+
+    def fake_sleep(sec: float) -> None:
+        clock_t["v"] += max(sec, 0.25)
+
+    drv = FakeU2Driver(
+        [
+            unchecked_xml,  # 1: ensure_damai_foreground
+            unchecked_xml,  # 2: _step_select_date_and_price 检测页态跳过
+            unchecked_xml,  # 3: _step_select_users_and_commit 进入确认页 -> 第0次点击提交
+            unchecked_xml,  # 4: (+0.25s) 退避未到
+            unchecked_xml,  # 5: (+0.50s) 第1次退避补击 -> retries=1
+            unchecked_xml,  # 6: (+0.75s) 退避未到
+            unchecked_xml,  # 7: (+1.00s) 第2次退避补击 -> retries=2
+            unchecked_xml,  # 8: (+1.25s) 发现 retries>=2 且仍在确认页 -> 触发补选救援，勾选 Attendee4
+            checked_xml,    # 9: 补选后立即重抓页面 -> 点击立即提交
+            PAYMENT_XML,    # 10: 进入收银台
+        ]
+    )
+    bot = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            users=["Attendee1", "Attendee2", "Attendee3", "Attendee4"],
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            congestion_retry_seconds=8.0,
+            calibration_path="",
+        ),
+        driver=drv,
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("preset_users_rescued") is True
+    assert res.metrics.get("preset_users_rescued_count") == 1
+    # Attendee4 复选框中心 (1020, 800) 必须被精准点击 1 次；Attendee1~3 (y=440/560/680) 绝不可被反选点击
+    assert (1020, 800) in drv.clicks
+    assert all(y not in (440, 560, 680) for _, y in drv.clicks)
+
+
+def test_watch_followup_rounds_disable_blind_tap_and_standby_and_refresh_clears_congestion(tmp_path):
+    """验证回流第2轮起禁盲打、禁切后台守点，且 _refresh_for_restock 能清拥堵并保护详情/首页不被误退。"""
+
+    locked_sku_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="场次" clickable="false" enabled="true" bounds="[40,300][200,360]" />
+        <node index="1" text="2026-12-31 周四 19:00" resource-id="cn.damai:id/tv_perform_name" clickable="true" selected="true" enabled="true" bounds="[40,400][600,520]" />
+        <node index="2" text="票档" clickable="false" enabled="true" bounds="[40,700][200,760]" />
+        <node index="3" text="看台680元 缺货登记" clickable="true" enabled="false" bounds="[40,800][520,920]" />
+        <node index="4" text="即将开抢" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="false" bounds="[60,2350][1150,2500]" />
+      </node>
+    </hierarchy>"""
+
+    congestion_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="当前排队人数太多啦，请稍后再试" clickable="false" enabled="true" bounds="[160,900][1000,1020]" />
+        <node index="1" text="返回重新选购" resource-id="cn.damai:id/damai_theme_dialog_cancel_btn" clickable="true" enabled="true" bounds="[200,1300][520,1400]" />
+        <node index="2" text="再试一次" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[600,1300][920,1400]" />
+      </node>
+    </hierarchy>"""
+
+    home_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="首页" clickable="true" enabled="true" bounds="[40,2450][200,2580]" />
+        <node index="1" text="演唱会" clickable="true" enabled="true" bounds="[40,400][240,480]" />
+        <node index="2" text="我的" clickable="true" enabled="true" bounds="[960,2450][1160,2580]" />
+      </node>
+    </hierarchy>"""
+
+    class PressDriver(FakeU2Driver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.presses: list[str] = []
+
+        def press(self, key: str) -> None:
+            self.presses.append(key)
+
+    # 1) 测试 _refresh_for_restock：拥堵弹窗点“返回重新选购”，确认订单页按 back，详情页/首页绝不 press back
+    refresh_drv = PressDriver([congestion_xml])
+    refresh_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=refresh_drv,
+        debug_dump_path=None,
+    )
+    refresh_bot._last_xml = congestion_xml
+    refresh_bot._refresh_for_restock()
+    assert (360, 1350) in refresh_drv.clicks
+
+    order_drv = PressDriver([ORDER_CONFIRM_XML])
+    order_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=order_drv,
+        debug_dump_path=None,
+    )
+    order_bot._last_xml = ORDER_CONFIRM_XML
+    order_bot._refresh_for_restock()
+    assert order_drv.presses == ["back"]
+
+    detail_drv = PressDriver([DETAIL_PAGE_XML])
+    detail_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=detail_drv,
+        debug_dump_path=None,
+    )
+    detail_bot._last_xml = DETAIL_PAGE_XML
+    detail_bot._refresh_for_restock()
+    assert detail_drv.presses == []
+
+    home_drv = PressDriver([home_xml])
+    home_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=home_drv,
+        debug_dump_path=None,
+    )
+    home_bot._last_xml = home_xml
+    home_bot._refresh_for_restock()
+    assert home_drv.presses == []
+
+    # 2) 测试 watch_and_buy：首轮准点允许盲打，第2轮起停在详情/未解锁选票页绝不盲打也不切最近任务
+    now_t = [datetime(2026, 12, 31, 12, 59, 55).timestamp()]
+
+    class WatchClock:
+        def sync(self, **_kw):
+            return SimpleNamespace(source="MTOP", offset_ms=0.0, min_rtt_ms=10.0)
+
+        def wait_until(self, *_args, **_kwargs):
+            now_t[0] += 5.0
+            return 0.0
+
+    class FollowupDriver(PressDriver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.keyevents: list[int] = []
+
+        def keyevent(self, code: int):
+            self.keyevents.append(code)
+
+    from damai_appium import calibration
+
+    blind_xy = (888, 2222)
+    cal_file = tmp_path / "cal_watch.json"
+    calibration.save_calibration_profile(
+        calibration.CalibrationProfile(show_key="汪苏泷|深圳", show_title="汪苏泷演唱会", city="深圳", buy_xy=blind_xy),
+        path=cal_file,
+    )
+
+    loading_detail_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="深圳" clickable="true" enabled="true" bounds="[80,400][240,460]" />
+        <node index="1" text="演出详情" clickable="false" enabled="true" bounds="[40,100][300,180]" />
+      </node>
+    </hierarchy>"""
+
+    watch_drv = FollowupDriver(
+        [
+            loading_detail_xml,  # 1: R1 前台检测（无“立即购买”按钮，依赖校准坐标）
+            loading_detail_xml,  # 2: R1 _prelock_hot_buy_button
+            locked_sku_xml,      # 3: R1 零点盲击 blind_xy 后跳入未解锁 SKU 页 -> 跳出详情等待
+            locked_sku_xml,      # 4: R1 _step_select_date_and_price 检测到缺货不可选 -> 退出 R1
+            loading_detail_xml,  # 5: R2 前台检测（详情页：绝不再盲打 blind_xy；1轮超 step_timeout=0.2s 退出）
+            locked_sku_xml,      # 6: R3 前台检测（未解锁 SKU 页：绝不走 sku_standby 切最近任务）
+            locked_sku_xml,      # 7: R3 _step_select_date_and_price 缺货退出 R3
+            ORDER_CONFIRM_XML,   # 8: R4 前台检测
+            ORDER_CONFIRM_XML,   # 9: R4 _step_select_date_and_price 跳过
+            ORDER_CONFIRM_XML,   # 10: R4 _step_select_users_and_commit 勾选并提交
+            PAYMENT_XML,         # 11: R4 进入收银台
+        ]
+    )
+    watch_bot = DamaiU2Bot(
+        TicketConfig(
+            keyword="汪苏泷",
+            city="深圳",
+            date="2026-12-31",
+            price="看台680元",
+            users=["Attendee1"],
+            start_time="2026-12-31 13:00:00",
+            step_timeout=0.2,
+            blind_turbo=True,
+            sku_standby=True,
+            watch_mode=True,
+            watch_interval_sec=1.0,
+            watch_max_minutes=10.0,
+            sound_alert=False,
+            humanize_tap=False,
+            calibration_path=str(cal_file),
+        ),
+        driver=watch_drv,
+        clock=WatchClock(),
+        time_fn=lambda: now_t[0],
+        mono_fn=lambda: now_t[0],
+        sleep_fn=lambda s: now_t.__setitem__(0, now_t[0] + max(s, 0.25)),
+        debug_dump_path=None,
+    )
+    res = watch_bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    # 仅 R1 准点触发瞬间盲打 1 次 blind_xy，R2 回流详情页绝不再盲打，R3 未解锁选票页绝不切最近任务
+    assert watch_drv.clicks.count(blind_xy) == 1
+    assert 187 not in watch_drv.keyevents
+
+
+
 
 
 
