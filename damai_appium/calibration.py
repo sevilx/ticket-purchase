@@ -385,21 +385,79 @@ def run_calibrate(
                 profile.date_xy = date_node.center
                 print(f"  ✓ 已锁定目标场次：date_index={date_node.index}, date_xy={date_node.center}")
 
+        def _scan_prices_in_cur_frame(
+            cur_nodes: list[UiNode],
+            cur_p_items: list[UiNode],
+            cur_shot: Any | None,
+        ) -> tuple[list[UiNode], UiNode | None, dict[int, str]]:
+            wn_p = cur_nodes
+            ocr_map_p: dict[int, str] = {}
+            full_p_items = [n for n in cur_p_items if n.bounds is not None and (n.bounds[3] - n.bounds[1]) >= 70]
+            if full_p_items and all(not n.combined_text for n in full_p_items) and cur_shot is not None:
+                ocr_map_p = ocr_recognize_nodes(drv, full_p_items, screenshot_img=cur_shot, fast_rec_first=True)
+                if not ocr_map_p:
+                    ocr_map_p = ocr_recognize_nodes(drv, full_p_items, screenshot_img=cur_shot, fast_rec_first=False)
+                if ocr_map_p:
+                    wn_p = enrich_container_nodes_with_ocr(wn_p, ocr_map_p, DEFAULT_PRICE_CONTAINER_ID)
+                    for idx_k, txt in sorted(ocr_map_p.items()):
+                        print(f"  [票档 index={idx_k}] {txt}")
+            pn = find_best_price_node(wn_p, target_price=eff_price, price_index=eff_price_index)
+            if pn is None and eff_price_index is not None:
+                pn = next((n for n in cur_p_items if n.index == eff_price_index), None)
+            return wn_p, pn, ocr_map_p
+
+        def _prices_need_scroll(
+            cur_nodes: list[UiNode],
+            cur_p_items: list[UiNode],
+            cur_perf_items: list[UiNode],
+            matched_pn: UiNode | None,
+        ) -> bool:
+            if matched_pn is not None:
+                return False
+            if not cur_p_items:
+                return len(cur_perf_items) >= 3
+            _, cur_vh = get_viewport_size(cur_nodes)
+            if cur_vh <= 0:
+                cur_vh = 2640
+            clipped = any(
+                n.bounds is not None and ((n.bounds[3] - n.bounds[1]) < 70 or n.bounds[3] >= cur_vh - 80)
+                for n in cur_p_items
+            )
+            return clipped or len(cur_p_items) <= 2
+
+        price_node: UiNode | None = None
+        all_ocr_prices: dict[int, str] = {}
         if price_items:
-            if need_ocr_prices and shot is not None:
-                ocr_prices = ocr_recognize_nodes(drv, price_items, screenshot_img=shot, fast_rec_first=True)
-                if not ocr_prices:
-                    ocr_prices = ocr_recognize_nodes(drv, price_items, screenshot_img=shot, fast_rec_first=False)
-                work_nodes = enrich_container_nodes_with_ocr(work_nodes, ocr_prices, DEFAULT_PRICE_CONTAINER_ID)
-                for idx_k, txt in sorted(ocr_prices.items()):
-                    print(f"  [票档 index={idx_k}] {txt}")
-            price_node = find_best_price_node(work_nodes, target_price=eff_price, price_index=eff_price_index)
-            if price_node is None and eff_price_index is not None:
-                price_node = next((n for n in price_items if n.index == eff_price_index), None)
-            if price_node is not None:
-                profile.price_index = price_node.index
-                profile.price_xy = price_node.center
-                print(f"  ✓ 已锁定目标票档：price_index={price_node.index}, price_xy={price_node.center}")
+            work_nodes, price_node, cur_ocr_p = _scan_prices_in_cur_frame(work_nodes, price_items, shot)
+            all_ocr_prices.update(cur_ocr_p)
+
+        for _ in range(2):
+            if not _prices_need_scroll(nodes, price_items, perform_items, price_node):
+                break
+            if not hasattr(drv, "swipe"):
+                break
+            vw, vh = get_viewport_size(nodes)
+            if vw <= 0 or vh <= 0:
+                vw, vh = 1216, 2640
+            prev_p_sig = [(n.index, n.bounds) for n in price_items]
+            drv.swipe(vw // 2, min(vh - 200, int(vh * 0.72)), vw // 2, max(280, int(vh * 0.25)), duration=0.12)
+            time.sleep(0.18)
+            nodes = parse_hierarchy_xml(fast_dump_hierarchy(drv))
+            perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+            price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+            shot = capture_screenshot(drv) if any(not n.combined_text for n in price_items) else None
+            work_nodes, price_node, cur_ocr_p = _scan_prices_in_cur_frame(nodes, price_items, shot)
+            all_ocr_prices.update(cur_ocr_p)
+            cur_p_sig = [(n.index, n.bounds) for n in price_items]
+            if cur_p_sig == prev_p_sig and price_node is None:
+                break
+
+        if price_node is not None:
+            profile.price_index = price_node.index
+            profile.price_xy = price_node.center
+            print(f"  ✓ 已锁定目标票档：price_index={price_node.index}, price_xy={price_node.center}")
+        elif all_ocr_prices and any("预约" in txt for txt in all_ocr_prices.values()):
+            print("  ! 检测到当前票档区处于预约态（尚未放出可购价位），本次不记录/不覆盖票档索引。")
 
         plus_btn = _pick_first(nodes, resource_ids=("cn.damai:id/img_jia",), texts=("+", "＋"))
         if plus_btn and plus_btn.center:

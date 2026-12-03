@@ -100,8 +100,8 @@ uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 | :--- | :--- | :--- |
 | `--blind-turbo` | Off | Route B: skips mid-SKU hierarchy dumps once the SKU sheet appears and fires smart-quantity atomic combo taps (`[tier -> + × N -> confirm]`, or single-tap `[confirm]` if strategy pre-filled) + first-frame checkout submit |
 | `--preset-users` | Off | Trusts attendees pre-selected in Damai's built-in **抢票攻略**, skipping attendee lookup/tapping on the order confirmation page |
-| `--sku-standby` | Off | Waits inside the SKU sheet; auto-switches to Android Recents `300 ms` before drop time (`onPause`) and presses Back at drop time to trigger `NcovSkuActivity.onResume()` hot refresh, falling back to the detail page automatically if reserve mode does not unlock |
-| `--standby-fallback-ms <N>` | `750` | Timeout (ms) before `--sku-standby` presses Back to fall back to the detail page |
+| `--sku-standby` / `--no-sku-standby` | On | Waits inside the SKU sheet; auto-switches to Android Recents `300 ms` before drop time (`onPause`) and presses Back at drop time to trigger `NcovSkuActivity.onResume()` hot refresh, falling back to the detail page automatically if reserve mode does not unlock (pass `--no-sku-standby` to disable) |
+| `--standby-fallback-ms <N>` | `600` | Timeout (ms) before `--sku-standby` presses Back to fall back to the detail page |
 | `--strict-price` | Off | Re-enables bottom `tv_price` readback verification after tapping a tier (off by default when `price_index` / calibration is known, saving `200–450 ms`) |
 | `--tap-ms <N>` | `50` / `35` | Overrides minimum tap interval (ms) for both standard turbo (`50 ms`) and `--blind-turbo` (`35 ms`) |
 | `--date-index <N>` / `--price-index <N>` | `None` | Explicit 0-based session/tier index overrides (auto-scrolls back to top when a multi-session tour hides earlier dates off-screen) |
@@ -144,8 +144,8 @@ This repository includes dedicated agent instructions in [AGENTS.md](AGENTS.md) 
   "strict_price_verify": false,
   "min_tap_interval_ms": 50,
   "blind_tap_interval_ms": 35,
-  "sku_standby": false,
-  "sku_standby_fallback_ms": 750,
+  "sku_standby": true,
+  "sku_standby_fallback_ms": 600,
   "calibration_path": null,
   "congestion_retry_seconds": 20.0,
   "humanize_tap": true,

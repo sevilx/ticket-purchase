@@ -151,6 +151,8 @@ class DamaiU2Bot:
         self._standby_alt_date_xy: tuple[int, int] | None = None
         self._standby_refreshed_nodes: list[UiNode] | None = None
         self._sku_confirm_sent_mono: float | None = None
+        self._run_exec_mono: float | None = None
+        self._first_failure_dumped: bool = False
 
     def _ensure_activity_watcher(self) -> Any | None:
         """在真机极速模式（或测试注入）下启动常驻 logcat 事件监听器，失败静默降级。"""
@@ -197,12 +199,16 @@ class DamaiU2Bot:
             self._activity_watcher = None
 
     def _record_step(self, steps: list[str], message: str) -> None:
-        """记录执行步骤并实时打印到控制台。"""
+        """记录执行步骤并实时打印到控制台（开抢后附带相对毫秒时间戳）。"""
         steps.append(message)
-        print(f"  -> {message}", flush=True)
+        if self._run_exec_mono is not None:
+            rel_ms = max(0.0, (self._mono() - self._run_exec_mono) * 1000.0)
+            print(f"  -> [+{rel_ms:.1f}ms] {message}", flush=True)
+        else:
+            print(f"  -> {message}", flush=True)
 
     def _dump_failure_snapshot(self, result: RunResult) -> None:
-        """当执行未到达终态时，保存最后一次页面 XML 并打印状态与文本摘要。"""
+        """当执行未到达终态时，保存最后一次页面 XML（并锁定保留首枪失败现场）且打印状态与摘要。"""
         if result.is_terminal_success or not self._last_xml:
             return
         nodes = parse_hierarchy_xml(self._last_xml)
@@ -212,6 +218,11 @@ class DamaiU2Bot:
             try:
                 self._debug_dump_path.write_text(self._last_xml, encoding="utf-8")
                 print(f"  [诊断] 已保存失败现场至 {self._debug_dump_path}", flush=True)
+                if not self._first_failure_dumped:
+                    first_path = self._debug_dump_path.with_name("first_attempt_failed.xml")
+                    first_path.write_text(self._last_xml, encoding="utf-8")
+                    self._first_failure_dumped = True
+                    print(f"  [诊断] 已锁定首枪失败现场至 {first_path}", flush=True)
             except Exception:
                 pass
         print(f"  [诊断] 失败时页面状态={state.value} | 可见文本摘要={texts}", flush=True)
@@ -633,6 +644,11 @@ class DamaiU2Bot:
         ocr_dates: dict[int, str] = {}
         if date_node is None:
             perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+            # 已知目标场次索引且明确不在当前可见索引区间时，直接跳过 OCR 交由滚动逻辑处理
+            if effective_date_idx is not None and perform_items:
+                vis_indices = [n.index for n in perform_items]
+                if effective_date_idx < min(vis_indices) or effective_date_idx > max(vis_indices):
+                    return None, "", {}, reusable_screenshot
             # 跳过高度不足 80px 的顶部裁切边缘残卡，避免半截文字干扰 OCR
             avail_performs = [
                 n
@@ -679,54 +695,70 @@ class DamaiU2Bot:
             return nodes, date_node, fallback_reason, reusable_screenshot
 
         all_recognized: dict[int, str] = dict(ocr_dates)
+        effective_date_idx = self.config.date_index if self.config.date_index is not None else self._resolved_date_index
 
         def _sig(ns: list[UiNode]) -> list[tuple[int, tuple[int, int, int, int] | None]]:
             return [(n.index, n.bounds) for n in get_container_clickable_items(ns, DEFAULT_PERFORM_CONTAINER_ID)]
 
-        # 优先向上翻回顶部（解决 6 场演出默认停在下半屏导致 idx=0..2 被藏在标题栏上方）
-        if self._has_hidden_top_performs(nodes):
-            prev_sig = _sig(nodes)
-            for _ in range(3):
-                if not self._scroll_sku_list("to_top", nodes):
+        def _scroll_dir_pass(direction: str, max_swipes: int) -> tuple[list[UiNode], UiNode | None, str, Any | None]:
+            nonlocal reusable_screenshot, fallback_reason
+            cur_nodes = nodes
+            prev_sig = _sig(cur_nodes)
+            for _ in range(max_swipes):
+                if not self._scroll_sku_list(direction, cur_nodes):
                     break
                 new_nodes = self._dump_nodes()
                 reusable_screenshot = None
                 cur_sig = _sig(new_nodes)
-                nodes = new_nodes
-                date_node, fb2, ocr2, reusable_screenshot = self._locate_date_node_in_frame(
-                    nodes, metrics, reusable_screenshot
+                cur_nodes = new_nodes
+                found, fb, ocr_map, reusable_screenshot = self._locate_date_node_in_frame(
+                    cur_nodes, metrics, reusable_screenshot
                 )
-                all_recognized.update(ocr2)
-                if date_node is not None:
-                    self._record_step(steps, f"已上滑场次列表找回顶部隐藏场次：{fb2 or date_node.combined_text or self.config.date}")
-                    return nodes, date_node, fb2, reusable_screenshot
-                if fb2:
-                    fallback_reason = fb2
-                if cur_sig == prev_sig or not self._has_hidden_top_performs(nodes):
+                all_recognized.update(ocr_map)
+                if found is not None:
+                    action_label = "上滑" if direction == "to_top" else "下滑"
+                    self._record_step(steps, f"已{action_label}场次列表找回隐藏场次：{fb or found.combined_text or self.config.date}")
+                    return cur_nodes, found, fb, reusable_screenshot
+                if fb:
+                    fallback_reason = fb
+                if cur_sig == prev_sig:
+                    break
+                if direction == "to_top" and not self._has_hidden_top_performs(cur_nodes) and effective_date_idx is None:
                     break
                 prev_sig = cur_sig
+            return cur_nodes, None, fallback_reason, reusable_screenshot
+
+        cur_performs = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+        want_bottom_first = bool(
+            effective_date_idx is not None
+            and cur_performs
+            and effective_date_idx > max(n.index for n in cur_performs)
+        )
+        want_top_first = (not want_bottom_first) and (
+            self._has_hidden_top_performs(nodes)
+            or bool(
+                effective_date_idx is not None
+                and cur_performs
+                and effective_date_idx < min(n.index for n in cur_performs)
+            )
+        )
+
+        if want_bottom_first:
+            nodes, date_node, fallback_reason, reusable_screenshot = _scroll_dir_pass("to_bottom", 2)
+            if date_node is not None:
+                return nodes, date_node, fallback_reason, reusable_screenshot
+
+        # 优先向上翻回顶部（解决 6 场演出默认停在下半屏导致 idx=0..2 被藏在标题栏上方）
+        if want_top_first or self._has_hidden_top_performs(nodes):
+            nodes, date_node, fallback_reason, reusable_screenshot = _scroll_dir_pass("to_top", 3)
+            if date_node is not None:
+                return nodes, date_node, fallback_reason, reusable_screenshot
 
         # 若仍未找到且场次较多，再向下排查底部隐藏场次（最多 2 次）
-        if len(get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)) >= 3:
-            prev_sig = _sig(nodes)
-            for _ in range(2):
-                if not self._scroll_sku_list("to_bottom", nodes):
-                    break
-                new_nodes = self._dump_nodes()
-                reusable_screenshot = None
-                cur_sig = _sig(new_nodes)
-                if cur_sig == prev_sig:
-                    nodes = new_nodes
-                    break
-                nodes = new_nodes
-                prev_sig = cur_sig
-                date_node, fb3, ocr3, reusable_screenshot = self._locate_date_node_in_frame(
-                    nodes, metrics, reusable_screenshot
-                )
-                all_recognized.update(ocr3)
-                if date_node is not None:
-                    self._record_step(steps, f"已下滑场次列表找到目标场次：{fb3 or date_node.combined_text or self.config.date}")
-                    return nodes, date_node, fb3, reusable_screenshot
+        if not want_bottom_first and len(get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)) >= 3:
+            nodes, date_node, fallback_reason, reusable_screenshot = _scroll_dir_pass("to_bottom", 2)
+            if date_node is not None:
+                return nodes, date_node, fallback_reason, reusable_screenshot
 
         # 单场未隐藏文本兜底（若共有 1 场且无 OCR 文本冲突则自动选中）
         if not all_recognized and not fallback_reason:
@@ -736,6 +768,73 @@ class DamaiU2Bot:
             fallback_reason = f"视觉OCR已扫描场次（{recognized_txt}），但均未匹配目标日期 '{self.config.date}'。"
 
         return nodes, date_node, fallback_reason, reusable_screenshot
+
+    def _has_clipped_or_hidden_prices(
+        self,
+        nodes: list[UiNode],
+        target_price_index: int | None = None,
+    ) -> bool:
+        """判断票档容器是否被多场次挤出屏幕底边、严重裁切或目标索引尚未露出视口。"""
+        vp = get_viewport_size(nodes)
+        vh = vp[1] if vp[1] > 0 else 2640
+        perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+        price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+
+        if not price_items:
+            return len(perform_items) >= 3
+
+        if target_price_index is not None:
+            target_node = next((n for n in price_items if n.index == target_price_index), None)
+            if target_node is None:
+                return True
+            if target_node.bounds is not None and (target_node.bounds[3] - target_node.bounds[1]) < 60:
+                return True
+            if get_visible_tap_point(target_node, vp) is None:
+                return True
+
+        # 当多场次占满屏幕导致底部仅露出 <= 2 个票档卡片且底部贴边/被裁切时，需要继续下滑露出全部票档与加号
+        clipped_bottom = any(
+            n.bounds is not None and ((n.bounds[3] - n.bounds[1]) < 60 or n.bounds[3] >= vh - 60)
+            for n in price_items
+        )
+        if clipped_bottom and len(price_items) <= 2:
+            return True
+        if all(n.bounds is not None and n.bounds[3] >= vh - 60 for n in price_items):
+            return True
+        return False
+
+    def _ensure_prices_in_view(
+        self,
+        nodes: list[UiNode],
+        *,
+        target_price_index: int | None = None,
+        steps: list[str] | None = None,
+    ) -> tuple[list[UiNode], bool]:
+        """当票档区或张数加号被多场次挤到屏幕底边之外时，自动向下滑动露出完整票档区。"""
+        if not self._has_clipped_or_hidden_prices(nodes, target_price_index=target_price_index):
+            return nodes, False
+
+        def _price_sig(ns: list[UiNode]) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+            return [(n.index, n.bounds) for n in get_container_clickable_items(ns, DEFAULT_PRICE_CONTAINER_ID)]
+
+        scrolled_any = False
+        prev_sig = _price_sig(nodes)
+        for _ in range(2):
+            if not self._scroll_sku_list("to_bottom", nodes):
+                break
+            new_nodes = self._dump_nodes()
+            scrolled_any = True
+            cur_sig = _price_sig(new_nodes)
+            nodes = new_nodes
+            if not self._has_clipped_or_hidden_prices(nodes, target_price_index=target_price_index):
+                break
+            if cur_sig == prev_sig:
+                break
+            prev_sig = cur_sig
+
+        if scrolled_any and steps is not None:
+            self._record_step(steps, "已向下滑动选票页以完整露出票档与数量区")
+        return nodes, scrolled_any
 
     def _prelock_hot_buy_button(self, steps: list[str]) -> None:
         """在定时等待前预先锁定演出详情页购买坐标，或（sku_standby）选票页守点刷新坐标。"""
@@ -1236,6 +1335,11 @@ class DamaiU2Bot:
                 probe_nodes = self._dump_nodes(use_cached=True)
                 probe_state = detect_page_state(probe_nodes)
                 if probe_state == PageState.SKU_SELECT_PAGE:
+                    # 若选票页本身已处于可购解锁态（如非定时即刻抢/演练或回流抢），免去多余守点切后台刷新，直接接管秒选
+                    if is_sku_unlocked_for_purchase(probe_nodes) is not None:
+                        self._standby_refreshed_nodes = probe_nodes
+                        metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                        return None
                     early_res, fallback_to_detail = self._step_sku_standby_refresh_or_fallback(steps, metrics)
                     if early_res is not None:
                         return early_res
@@ -1454,19 +1558,20 @@ class DamaiU2Bot:
     ) -> bool:
         """
         单张/多张智能原子连击执行器：
-        1. 读取当前已选张数 `get_selected_ticket_count(nodes)` 计算加号差值 `need_plus`；
-        2. 若大麦“抢票攻略”已预填好目标张数且底部单价/总价匹配目标票档，直接单点 `confirm_xy` 直冲；
-        3. 若需加张数，打包 `[target_xy, plus_xy × need_plus, confirm_xy]` 进一条原子顺序指令连发（找不到加号则返回 False 交由分步路径处理）。
+        1. 读取当前已选张数 `get_selected_ticket_count(nodes, unit_price=...)` 计算加/减号差值；
+        2. 若大麦“抢票攻略”已预填好恰好等于目标张数且底部单价/总价匹配目标票档，直接单点 `confirm_xy` 直冲；
+        3. 若需增减张数，打包 `[target_xy, (plus_xy|minus_xy) × N, confirm_xy]` 进一条原子顺序指令连发。
         """
         if confirm_xy is None:
             return False
 
         wanted_qty = self.config.effective_ticket_count
-        cur_qty = get_selected_ticket_count(nodes)
-        need_plus = max(0, wanted_qty - cur_qty)
-
-        # 检查是否已由大麦“抢票攻略”自动带出正确票档和足额张数
         target_amount = extract_price_amount(self.config.price)
+        cur_qty = get_selected_ticket_count(nodes, unit_price=target_amount)
+        need_plus = max(0, wanted_qty - cur_qty)
+        need_minus = max(0, cur_qty - wanted_qty)
+
+        # 检查是否已由大麦“抢票攻略”自动带出正确票档和恰好一致的张数
         bottom_price = get_selected_bottom_price(nodes)
         preset_price_ok = (
             target_amount is not None
@@ -1477,7 +1582,7 @@ class DamaiU2Bot:
                 or abs(bottom_price - target_amount * wanted_qty) <= 0.01
             )
         )
-        if cur_qty >= wanted_qty and preset_price_ok and need_plus == 0:
+        if cur_qty == wanted_qty and preset_price_ok and need_plus == 0 and need_minus == 0:
             watcher = self._ensure_activity_watcher()
             self._sku_confirm_sent_mono = watcher.now() if watcher is not None else self._mono()
             self._tap_combo_xy([confirm_xy])
@@ -1516,6 +1621,15 @@ class DamaiU2Bot:
                 return False
             self._recorded_cal["plus_xy"] = plus_xy
             tap_points.extend([plus_xy] * need_plus)
+        elif need_minus > 0:
+            minus_btn = self._find_first_node(
+                nodes,
+                resource_ids=("cn.damai:id/img_jian",),
+                texts=("-", "－"),
+            )
+            if minus_btn is None or minus_btn.center is None:
+                return False
+            tap_points.extend([minus_btn.center] * need_minus)
         tap_points.append(confirm_xy)
 
         watcher = self._ensure_activity_watcher()
@@ -1533,7 +1647,12 @@ class DamaiU2Bot:
             metrics["blind_sku"] = True
         metrics["sku_ms"] = round((t_combo_done - t_start) * 1000.0, 1)
         tag = "[盲打极速档] " if is_blind else "极速直选"
-        qty_note = f" -> 加号×{need_plus}" if need_plus > 0 else ""
+        if need_plus > 0:
+            qty_note = f" -> 加号×{need_plus}"
+        elif need_minus > 0:
+            qty_note = f" -> 减号×{need_minus}"
+        else:
+            qty_note = ""
         self._record_step(steps, f"{tag}异步原子{len(tap_points)}连击：票档{target_xy}{qty_note} -> 确定{confirm_xy}")
         return True
 
@@ -1603,10 +1722,43 @@ class DamaiU2Bot:
         if show_title := get_show_title(nodes):
             self._recorded_cal["show_title"] = show_title
 
-        # 0.5 路线 B：--blind-turbo 盲打极速档（场次落稳后动态取最新实时坐标连击，支持单张与多张智能原子连击）
         eff_blind_price_idx = (
             self.config.price_index if self.config.price_index is not None else self._resolved_price_index
         )
+
+        # 0.2 攻略预填 0ms 首帧直冲：大麦“抢票攻略”已自动带满多张(>=2且恰好等于目标张数)且价位匹配时，免滚动直接单点确定
+        early_confirm = is_sku_unlocked_for_purchase(nodes)
+        early_unit_price = extract_price_amount(self.config.price)
+        if (
+            early_confirm is not None
+            and early_confirm.center is not None
+            and self.config.effective_ticket_count >= 2
+            and get_selected_ticket_count(nodes, unit_price=early_unit_price) == self.config.effective_ticket_count
+        ):
+            perform_items_0 = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+            has_selected_perf = any(n.selected for n in perform_items_0)
+            date_conflict = False
+            if has_selected_perf and (self.config.date or self.config.date_index is not None):
+                eff_d0 = self.config.date_index if self.config.date_index is not None else self._resolved_date_index
+                matched_d0 = find_best_date_node(nodes, self.config.date) if self.config.date else None
+                if matched_d0 is None and eff_d0 is not None:
+                    matched_d0, _ = find_fallback_date_node(nodes, eff_d0)
+                if matched_d0 is not None and not matched_d0.selected:
+                    date_conflict = True
+            if not date_conflict and self._try_atomic_sku_combo(
+                nodes,
+                target_xy=None,
+                confirm_xy=early_confirm.center,
+                price_idx=eff_blind_price_idx,
+                steps=steps,
+                metrics=metrics,
+                t_start=t_start,
+                t_price_ready=t_sku_ready,
+                is_blind=self.config.blind_turbo,
+            ):
+                return None
+
+        # 0.5 路线 B：--blind-turbo 盲打极速档（场次落稳后动态取最新实时坐标连击，支持单张与多张智能原子连击）
         cal = self._cal_profile
         has_blind_target = eff_blind_price_idx is not None or (cal is not None and cal.price_xy is not None)
         if self.config.blind_turbo and has_blind_target:
@@ -1618,6 +1770,16 @@ class DamaiU2Bot:
                 cur_d_node = find_best_date_node(nodes, self.config.date) if self.config.date else None
                 if cur_d_node is None and eff_d_idx is not None:
                     cur_d_node, _ = find_fallback_date_node(nodes, eff_d_idx)
+                perform_items_cur = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
+                if cur_d_node is None and (
+                    self._has_hidden_top_performs(nodes) or len(perform_items_cur) >= 3
+                ):
+                    nodes, scrolled_d, _, reusable_screenshot = self._resolve_date_node_with_scroll(
+                        nodes, steps, metrics, reusable_screenshot
+                    )
+                    if scrolled_d is not None:
+                        cur_d_node = scrolled_d
+                    perform_items_cur = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
                 has_existing_prices = bool(get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID))
                 # 第 0 场次在大麦页面默认已预选并带出票档时（XML 不标 selected="true"），跳过多余重击避免触发延迟滚动
                 already_ready = (cur_d_node is not None and cur_d_node.selected) or (
@@ -1633,10 +1795,11 @@ class DamaiU2Bot:
                     d_xy = (
                         (get_visible_tap_point(cur_d_node, cur_vp) or cur_d_node.center)
                         if cur_d_node is not None
-                        else None
-                    ) or (cal.date_xy if cal else None)
+                        else (cal.date_xy if (cal and not perform_items_cur) else None)
+                    )
                     if d_xy is not None:
                         self._tap_calibrated_xy(d_xy)
+                        reusable_screenshot = None
                         self._recorded_cal["date_xy"] = d_xy
                         if cur_d_node is not None:
                             self._recorded_cal["date_index"] = cur_d_node.index
@@ -1646,10 +1809,17 @@ class DamaiU2Bot:
             t_price_ready = self._mono()
             metrics["perform_to_price_ms"] = round((t_price_ready - t_perform_start) * 1000.0, 1) if switched_date else 0.0
 
+            if self._has_clipped_or_hidden_prices(nodes, target_price_index=eff_blind_price_idx):
+                nodes, scrolled_p = self._ensure_prices_in_view(
+                    nodes, target_price_index=eff_blind_price_idx, steps=steps
+                )
+                if scrolled_p:
+                    reusable_screenshot = None
+
             live_price_node = (
                 find_best_price_node(nodes, target_price=self.config.price, price_index=eff_blind_price_idx)
                 if eff_blind_price_idx is not None
-                else None
+                else find_best_price_node(nodes, target_price=self.config.price, price_index=None)
             )
             cur_vp_after = get_viewport_size(nodes)
             target_xy = (
@@ -1657,8 +1827,17 @@ class DamaiU2Bot:
                 if live_price_node is not None
                 else None
             )
-            if target_xy is None and eff_blind_price_idx is None and cal is not None:
-                target_xy = cal.price_xy
+            if (
+                target_xy is None
+                and eff_blind_price_idx is None
+                and not get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+                and cal is not None
+                and cal.price_xy is not None
+            ):
+                # 防止在场次占满屏幕时误点落入场次容器内的过时 cal.price_xy
+                perf_node = next((n for n in nodes if n.resource_id == DEFAULT_PERFORM_CONTAINER_ID and n.bounds is not None), None)
+                if perf_node is None or perf_node.bounds is None or not (perf_node.bounds[1] <= cal.price_xy[1] <= perf_node.bounds[3]):
+                    target_xy = cal.price_xy
 
             live_confirm_btn = self._find_first_node(
                 nodes,
@@ -1738,6 +1917,12 @@ class DamaiU2Bot:
             and not self.config.strict_price_verify
             and known_price_idx is not None
         ):
+            if self._has_clipped_or_hidden_prices(nodes, target_price_index=known_price_idx):
+                nodes, scrolled_fast = self._ensure_prices_in_view(
+                    nodes, target_price_index=known_price_idx, steps=steps
+                )
+                if scrolled_fast:
+                    reusable_screenshot = None
             idx_node = find_best_price_node(
                 nodes,
                 target_price=self.config.price,
@@ -1776,32 +1961,34 @@ class DamaiU2Bot:
             return price_error
         nodes = latest_nodes
 
-        # 3. 智能差值调整购买张数（若“抢票攻略”已带足目标张数则跳过加号）
-        needed_extra = max(0, self.config.effective_ticket_count - get_selected_ticket_count(nodes))
-        if needed_extra > 0:
-            plus_btn = self._find_first_node(
-                nodes,
-                resource_ids=("cn.damai:id/img_jia",),
-                texts=("+", "＋"),
-            )
-            if plus_btn is None:
+        # 3. 智能差值调整购买张数（支持增购加号与超额减号防爆，若“抢票攻略”已恰好带足则跳过）
+        wanted_qty = self.config.effective_ticket_count
+        cur_qty = get_selected_ticket_count(nodes, unit_price=extract_price_amount(self.config.price))
+        needed_delta = wanted_qty - cur_qty
+        if needed_delta != 0:
+            is_add = needed_delta > 0
+            rids = ("cn.damai:id/img_jia",) if is_add else ("cn.damai:id/img_jian",)
+            texts = ("+", "＋") if is_add else ("-", "－")
+            qty_btn = self._find_first_node(nodes, resource_ids=rids, texts=texts)
+            if qty_btn is None:
                 nodes = self._dump_nodes()
-                plus_btn = self._find_first_node(
-                    nodes,
-                    resource_ids=("cn.damai:id/img_jia",),
-                    texts=("+", "＋"),
-                )
-            if plus_btn is None:
+                qty_btn = self._find_first_node(nodes, resource_ids=rids, texts=texts)
+            if qty_btn is None and self._scroll_sku_list("to_bottom", nodes):
+                nodes = self._dump_nodes()
+                qty_btn = self._find_first_node(nodes, resource_ids=rids, texts=texts)
+            if qty_btn is None:
+                btn_label = "加号" if is_add else "减号"
                 return RunResult(
                     status=RunStatus.FAILED,
-                    message=f"需要购买 {self.config.effective_ticket_count} 张，但未找到数量加号按钮。",
+                    message=f"需要将购票张数从 {cur_qty} 调整为 {wanted_qty} 张，但未找到数量{btn_label}按钮。",
                     steps=steps,
                     metrics=metrics,
                 )
-            for _ in range(needed_extra):
-                self._click_node(plus_btn)
+            for _ in range(abs(needed_delta)):
+                self._click_node(qty_btn)
                 self._sleep(0.04 if self.config.turbo_mode else 0.08)
-            self._record_step(steps, f"调整购票张数：{self.config.effective_ticket_count} 张")
+            action_desc = "调整购票张数" if is_add else "下调购票张数至"
+            self._record_step(steps, f"{action_desc}：{wanted_qty} 张")
             nodes = self._dump_nodes()
 
         # 4. 点击确定/购买进入确认订单页
@@ -1913,6 +2100,21 @@ class DamaiU2Bot:
 
         # 2. 使用显式配置的 price_index 或本轮会话已记忆的 _resolved_price_index
         effective_index = self.config.price_index if self.config.price_index is not None else self._resolved_price_index
+        nodes, scrolled_prices = self._ensure_prices_in_view(
+            nodes, target_price_index=effective_index, steps=steps
+        )
+        if scrolled_prices:
+            reusable_screenshot = None
+            text_matched = find_best_price_node(nodes, target_price=self.config.price, price_index=None)
+            if text_matched is not None:
+                self._recorded_cal["price_index"] = text_matched.index
+                if text_matched.center is not None:
+                    self._recorded_cal["price_xy"] = text_matched.center
+                self._click_node(text_matched)
+                self._record_step(steps, f"选择票档：{text_matched.combined_text}")
+                if not self.config.turbo_mode:
+                    self._sleep(0.2)
+                return None, nodes
         if effective_index is not None:
             idx_node = find_best_price_node(
                 nodes,
@@ -2514,6 +2716,10 @@ class DamaiU2Bot:
                 print(f"🎉 [回流监控第 {rounds} 轮成功] {res.message}", flush=True)
                 return res
 
+            # 若配置了定时开抢（start_time），首轮开抢结束才真正进入回流监控计时，避免倒计时等待吃掉监控时长
+            if rounds == 1 and self.config.start_time:
+                watch_start = self._time()
+
             elapsed_watch = self._time() - watch_start
             if max_sec is not None and elapsed_watch >= max_sec:
                 return RunResult(
@@ -2551,6 +2757,7 @@ class DamaiU2Bot:
         self._standby_alt_date_xy = None
         self._standby_refreshed_nodes = None
         self._sku_confirm_sent_mono = None
+        self._run_exec_mono = None
         try:
             drv = self._ensure_driver()
             self._cached_initial_xml = ensure_damai_foreground(drv, self.config.package_name) or ""
@@ -2560,6 +2767,7 @@ class DamaiU2Bot:
 
             self.wait_until_start_time(steps=steps, metrics=metrics)
             exec_start = self._mono()
+            self._run_exec_mono = exec_start
             self._maybe_navigate_from_home(steps)
 
             early = self._step_select_city_and_open_sku(steps, metrics)
@@ -2603,6 +2811,7 @@ class DamaiU2Bot:
 
     def run(self) -> RunResult:
         """按配置执行抢票任务：watch_mode=True 进入回流监控，否则按 max_retries 执行。"""
+        self._first_failure_dumped = False
         try:
             if self.config.watch_mode:
                 return self.watch_and_buy()

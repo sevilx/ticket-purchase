@@ -54,7 +54,7 @@ uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 | :--- | :--- |
 | `--blind-turbo` | Fastest mode after `--dry-run` / `damai-calibrate`: multi-ticket smart atomic combo (`[tier -> + × N -> confirm]` or preset direct confirm) + first-frame submit |
 | `--preset-users` | You already pre-selected the attendee in Damai's 抢票攻略 on the phone |
-| `--sku-standby` | Stay on the SKU sheet: pre-switches to Android Recents `-300 ms` before drop (`onPause`), snaps back at drop time to trigger `onResume()` hot refresh, and auto-falls back to detail page if still locked (tune with `--standby-fallback-ms`) |
+| `--sku-standby` | Enabled by default (`600 ms` fallback; pass `--no-sku-standby` to disable): stays on the SKU sheet, pre-switches to Android Recents `-300 ms` before drop (`onPause`), snaps back at drop time to trigger `onResume()` hot refresh, and auto-falls back to detail page if still locked (tune with `--standby-fallback-ms`) |
 | `--strict-price` | Re-enable bottom `tv_price` readback verification after tapping a tier (slower by `200–450 ms`) |
 | `--tap-ms <N>` | Override minimum inter-tap pacing in milliseconds (`50` default turbo / `35` blind-turbo) |
 

@@ -232,19 +232,21 @@ def get_selected_bottom_price(nodes: list[UiNode]) -> float | None:
     return None
 
 
-def get_selected_ticket_count(nodes: list[UiNode]) -> int:
+def get_selected_ticket_count(nodes: list[UiNode], unit_price: float | None = None) -> int:
     """
-    识别选票页当前已选购买张数（用于大麦“抢票攻略”已预填 3 张时跳过加号，或精准计算加号点击次数）：
-    1. 优先读取数量控件 `cn.damai:id/tv_num` / `et_num` / `tv_buy_num` / `sku_num_tv` 内的整数；
-    2. 其次查找加号按钮 `cn.damai:id/img_jia` 同一水平行左侧紧邻的纯数字文本节点（1~20）；
-    3. 未识别到时默认安全返回 1。
+    识别选票页当前已选购买张数（用于大麦“抢票攻略”已预填 3 张时跳过加号，或精准计算加减号点击次数）：
+    1. 优先读取数量控件 `cn.damai:id/tv_num` / `et_num` / `tv_buy_num` / `sku_num_tv` 内的数字（兼容 "1张"、"3张"、"3"、"×3"）；
+    2. 其次查找加号按钮 `cn.damai:id/img_jia` 同一水平行左侧紧邻的数量文本节点（1~20）；
+    3. 若控件文字被隐藏且传入有效单价 `unit_price > 0`，通过底部总价 ÷ 单价反推整数张数（2~20）；
+    4. 均未识别到时默认安全返回 1。
     """
+    qty_pattern = re.compile(r"\s*[×xX]?\s*(\d{1,2})\s*张?\s*")
     num_rids = ("cn.damai:id/tv_num", "cn.damai:id/et_num", "cn.damai:id/tv_buy_num", "cn.damai:id/sku_num_tv")
     for n in nodes:
         if _is_system_ui(n):
             continue
         if n.resource_id in num_rids:
-            m = re.fullmatch(r"\s*(\d{1,2})\s*", n.combined_text)
+            m = qty_pattern.fullmatch(n.combined_text)
             if m:
                 val = int(m.group(1))
                 if 1 <= val <= 20:
@@ -261,7 +263,7 @@ def get_selected_ticket_count(nodes: list[UiNode]) -> int:
         for n in nodes:
             if _is_system_ui(n) or n.center is None:
                 continue
-            m = re.fullmatch(r"\s*(\d{1,2})\s*", n.combined_text)
+            m = qty_pattern.fullmatch(n.combined_text)
             if not m:
                 continue
             val = int(m.group(1))
@@ -273,6 +275,14 @@ def get_selected_ticket_count(nodes: list[UiNode]) -> int:
                 best_qty = val
         if best_qty is not None:
             return best_qty
+
+    if unit_price is not None and unit_price > 0:
+        bottom_price = get_selected_bottom_price(nodes)
+        if bottom_price is not None and bottom_price > 0:
+            ratio = bottom_price / unit_price
+            rounded = round(ratio)
+            if 2 <= rounded <= 20 and abs(ratio - rounded) <= 0.01:
+                return int(rounded)
 
     return 1
 
@@ -334,18 +344,27 @@ def is_sku_unlocked_for_purchase(nodes: list[UiNode]) -> UiNode | None:
 
     app_nodes = [n for n in nodes if not _is_system_ui(n)]
     buy_markers = ("确定", "立即购买", "立即预订", "去结算")
+    # 新版大麦真机经常将底部“确定”按钮封装为自定义 View（text/content-desc 为空），需结合数量栏或底价确认可购态
+    has_live_purchase_controls = (get_selected_bottom_price(nodes) or 0) > 0 or any(
+        x.resource_id in ("cn.damai:id/tv_num", "cn.damai:id/img_jia", "cn.damai:id/layout_sku_num_ll")
+        for x in app_nodes
+    )
     for n in app_nodes:
         if not n.enabled or n.bounds is None:
             continue
-        is_candidate = n.resource_id in ("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy") or (
+        is_buy_btn_id = n.resource_id in ("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy")
+        is_candidate = is_buy_btn_id or (
             n.text.strip() in buy_markers or n.content_desc.strip() in buy_markers
         )
         if not is_candidate:
             continue
         btn_txt = f"{n.combined_text} {n.subtree_text}".strip()
-        if any(m in btn_txt for m in buy_markers) and not any(
-            bad in btn_txt for bad in ("预约", "缺货", "即将开抢")
-        ):
+        if btn_txt:
+            if any(m in btn_txt for m in buy_markers) and not any(
+                bad in btn_txt for bad in ("预约", "缺货", "即将开抢")
+            ):
+                return n
+        elif is_buy_btn_id and has_live_purchase_controls:
             return n
     return None
 
@@ -673,11 +692,23 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
     ):
         return PageState.SEAT_SELECT_PAGE
 
-    # 7. 首页 / “我的” Tab 页面（防将“观演人/地址”误判为确认订单页）
+    # 7. 首页 / “我的” / 演出频道列表页面（防将“观演人/地址”误判为确认订单页，或将频道页误判为详情页）
+    is_channel_list = (
+        "cn.damai:id/trade_project_detail_purchase_status_bar_container_fl" not in all_ids
+        and any(
+            rid in all_ids
+            for rid in (
+                "cn.damai:id/channel_search_text",
+                "cn.damai:id/homepage_project_item_title",
+                "cn.damai:id/channel_header_search_btn",
+            )
+        )
+    )
     if (
         "cn.damai:id/id_pioneer_home_tab_container" in all_ids
         or "cn.damai:id/pioneer_mine_center_header_user_name" in all_ids
         or ("首页" in all_texts and "我的" in all_texts and "大麦VIP" in all_texts)
+        or is_channel_list
     ):
         return PageState.HOME_OR_MINE_PAGE
 

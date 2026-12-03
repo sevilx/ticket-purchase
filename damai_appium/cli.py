@@ -24,8 +24,20 @@ from damai_appium.inspector import run_env_check, run_inspect
 INTERRUPT_EXIT_MSG = "\n🛑 已收到中断指令（Ctrl+C），程序已安全退出（未修改手机任何设置，大麦 App 保持原样）。"
 
 
+def _ensure_utf8_stdio() -> None:
+    """强制将标准输出/错误流切换为 UTF-8，避免 Windows 管道重定向时回退 GBK 导致 emoji 报错。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main_check(argv: list[str] | None = None) -> int:
     """环境体检入口。"""
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="检查 ADB、Android 真机连接、大麦安装、配置与服务器校时")
     parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
     args = parser.parse_args(argv)
@@ -38,6 +50,7 @@ def main_check(argv: list[str] | None = None) -> int:
 
 def main_clock(argv: list[str] | None = None) -> int:
     """大麦官方服务器毫秒级校时独立工具。"""
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="对大麦官方 MTOP 服务器进行毫秒级校时并测算推荐提前量")
     parser.add_argument("--samples", type=int, default=6, help="正式采样次数（默认 6）")
     args = parser.parse_args(argv)
@@ -87,6 +100,7 @@ def main_clock(argv: list[str] | None = None) -> int:
 
 def main_inspect(argv: list[str] | None = None) -> int:
     """真机页面控件探测入口。"""
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="抓取真机当前大麦界面控件结构，排查改版或确认 price_index")
     parser.add_argument("--serial", help="指定 Android 设备序列号", default=None)
     parser.add_argument("--save-xml", help="可选：将抓取的 XML 保存到指定文件路径", default=None)
@@ -103,6 +117,7 @@ def main_inspect(argv: list[str] | None = None) -> int:
 
 def main_calibrate(argv: list[str] | None = None) -> int:
     """离线预校准入口：在开抢前捕获目标演出的索引与热区坐标，实现 0ms OCR 开抢。"""
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="离线预校准当前大麦页面（详情页/选票页/确认页）索引与热区坐标")
     parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
     parser.add_argument("--serial", help="指定 Android 设备序列号", default=None)
@@ -145,6 +160,7 @@ def main_calibrate(argv: list[str] | None = None) -> int:
 
 def main_buy(argv: list[str] | None = None) -> int:
     """手机端极速自动选票与回流票监控主入口。"""
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="启动大麦 App 手机端极速选票（付款需由本人手工操作）")
     parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
     parser.add_argument("--serial", help="覆盖配置中的 device_serial", default=None)
@@ -171,12 +187,17 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sku-standby",
         action="store_true",
-        help="选票页零点守点刷新模式：停在选票页等待倒计时，到点原地触发刷新秒选确认；超时自动退回详情页兜底",
+        help="选票页零点守点刷新模式（默认已开启）：停在选票页等待倒计时，到点原地触发刷新秒选确认；超时自动退回详情页兜底",
+    )
+    parser.add_argument(
+        "--no-sku-standby",
+        action="store_true",
+        help="关闭选票页守点刷新模式，改回传统从详情页点击购买进入选票页",
     )
     parser.add_argument(
         "--standby-fallback-ms",
         type=int,
-        help="选票页守点原地刷新超时回退详情页阈值（毫秒，默认 750）",
+        help="选票页守点原地刷新超时回退详情页阈值（毫秒，默认 600）",
         default=None,
     )
     parser.add_argument("--calibration-file", help="指定预校准档案文件路径", default=None)
@@ -231,6 +252,8 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.blind_tap_interval_ms = args.tap_ms
         if args.sku_standby:
             cfg.sku_standby = True
+        if args.no_sku_standby:
+            cfg.sku_standby = False
         if args.standby_fallback_ms is not None:
             cfg.sku_standby_fallback_ms = args.standby_fallback_ms
         if args.calibration_file is not None:

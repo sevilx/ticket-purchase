@@ -183,5 +183,7 @@ credentials.json
 # 真机界面抓取与预校准调试文件
 current_page.xml
 last_failed_page.xml
+first_attempt_failed.xml
+run_*.log
 damai_appium/.damai_calibration.json
 .damai_calibration.json

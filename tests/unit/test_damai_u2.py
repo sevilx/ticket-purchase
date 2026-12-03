@@ -2215,6 +2215,7 @@ def test_route_b_blind_turbo_zero_mid_dump_combo_and_pacing(tmp_path):
         users=["Attendee1"],
         blind_turbo=True,
         preset_users=True,
+        sku_standby=False,
         blind_tap_interval_ms=35,
         humanize_tap=False,
         sound_alert=False,
@@ -3008,6 +3009,7 @@ def test_sku_standby_refresh_fallback_and_top_hidden_perform_scroll(monkeypatch,
             date="2026-12-25",
             price="看台680元",
             preset_users=True,
+            sku_standby=False,
             sound_alert=False,
             calibration_path="",
         ),
@@ -3035,8 +3037,9 @@ def test_sku_standby_refresh_fallback_and_top_hidden_perform_scroll(monkeypatch,
     assert prelock_bot._standby_alt_date_xy is not None
     assert any("选票页守点" in s for s in prelock_steps)
 
-    # 4. --sku-standby 切出切回触发 onResume 原地刷新命中模式：在选票页解锁后直接进入选票下单
-    standby_hit_drv = SwipeDriver([unlocked_sku_xml, unlocked_sku_xml, unlocked_sku_xml, unlocked_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
+    # 4. --sku-standby 切出切回触发 onResume 原地刷新命中模式：从未解锁选票页热刷新后解锁并立即进入选票下单
+    locked_sku_xml = unlocked_sku_xml.replace('text="确定"', 'text="取消预约"')
+    standby_hit_drv = SwipeDriver([locked_sku_xml, locked_sku_xml, unlocked_sku_xml, unlocked_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
     standby_hit_bot = DamaiU2Bot(
         TicketConfig(
             city="深圳",
@@ -3859,3 +3862,459 @@ def test_probe_device_timing_and_auto_tune_lead_time_and_clock_drift_warn(monkey
     )
     bot_explicit.run()
     assert captured_leads == [123]
+
+
+def test_preset_strategy_first_frame_fast_path_and_known_date_index_skips_ocr(monkeypatch):
+    """验证攻略预选满 3 张第 0 帧直冲，以及已知 date_index 在视口外时 0ms 上滑且不跑 OCR。"""
+    # 1. 选票页第 0 帧：抢票攻略已带出 3 张且底部总价匹配，0ms 直接单点确定（不点场次/票档/加号）
+    preset_sku_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[0,900][1216,1500]">
+          <node index="4" clickable="true" enabled="true" bounds="[74,900][1142,1100]" />
+          <node index="5" clickable="true" enabled="true" bounds="[74,1120][1142,1320]" />
+        </node>
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,1600][1216,1900]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[74,1620][580,1760]" />
+        </node>
+        <node index="2" text="3" resource-id="cn.damai:id/tv_num" bounds="[860,2100][920,2160]" />
+        <node index="3" text="+" resource-id="cn.damai:id/img_jia" clickable="true" enabled="true" bounds="[940,2100][1000,2160]" />
+        <node index="4" text="2040" resource-id="cn.damai:id/tv_price" bounds="[100,2420][260,2500]" />
+        <node index="5" text="确定" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    confirm_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" bounds="[100,100][400,180]" />
+        <node index="1" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+
+    class NoSwipeOcrDriver(FakeU2Driver):
+        def swipe(self, *_args, **_kwargs):
+            raise AssertionError("攻略已满 3 张第 0 帧直冲时不应该再滑动")
+
+        def screenshot(self):
+            raise AssertionError("攻略已满 3 张第 0 帧直冲时不应该截屏 OCR")
+
+    drv_fast = NoSwipeOcrDriver([preset_sku_xml, preset_sku_xml, confirm_xml, PAYMENT_XML])
+    cfg_fast = TicketConfig(
+        city="深圳",
+        date="2026-12-27",
+        date_index=2,
+        price="看台680元",
+        users=["Attendee1", "Attendee2", "Attendee3"],
+        blind_turbo=True,
+        preset_users=True,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    res_fast = DamaiU2Bot(cfg_fast, driver=drv_fast, sleep_fn=lambda _: None, debug_dump_path=None).run()
+    assert res_fast.status == RunStatus.REACHED_PAYMENT
+    # 仅点确定 (925, 2475) 与 提交 (925, 2475)，未点加号 (970, 2130)
+    assert (970, 2130) not in drv_fast.clicks
+    assert (925, 2475) in drv_fast.clicks
+
+    # 2. 已知 date_index=2 且当前仅露出 index=4,5 时，先 0ms 上滑找回 index=2，绝不触发 OCR
+    bottom_view_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[0,980][1216,1420]">
+          <node index="4" clickable="true" enabled="true" bounds="[74,984][1142,1184]" />
+          <node index="5" clickable="true" enabled="true" bounds="[74,1184][1142,1384]" />
+        </node>
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,2350][1216,2584]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[74,2352][645,2552]" />
+        </node>
+      </node>
+    </hierarchy>"""
+    top_view_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[0,900][1216,2100]">
+          <node index="0" clickable="true" enabled="true" bounds="[74,900][1142,1100]" />
+          <node index="1" clickable="true" enabled="true" bounds="[74,1100][1142,1300]" />
+          <node index="2" clickable="true" enabled="true" bounds="[74,1300][1142,1500]" />
+          <node index="3" clickable="true" enabled="true" bounds="[74,1500][1142,1700]" />
+        </node>
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,2150][1216,2580]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[74,2180][645,2320]" />
+        </node>
+        <node index="2" text="确定" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+
+    class ScrollDateDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([bottom_view_xml, bottom_view_xml, top_view_xml, top_view_xml, confirm_xml, PAYMENT_XML])
+            self.swipes: list[tuple[int, int, int, int]] = []
+
+        def swipe(self, sx, sy, ex, ey, duration=0.12):
+            self.swipes.append((sx, sy, ex, ey))
+
+        def screenshot(self):
+            raise AssertionError("已知 date_index 且上滑即可见时不得触发 screenshot OCR")
+
+    drv_scroll = ScrollDateDriver()
+    cfg_scroll = TicketConfig(
+        city="深圳",
+        date="2026-12-27",
+        date_index=2,
+        price="看台680元",
+        price_index=0,
+        users=["Attendee1"],
+        blind_turbo=False,
+        preset_users=True,
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    res_scroll = DamaiU2Bot(cfg_scroll, driver=drv_scroll, sleep_fn=lambda _: None, debug_dump_path=None).run()
+    assert res_scroll.status == RunStatus.REACHED_PAYMENT
+    assert len(drv_scroll.swipes) >= 1
+    assert (608, 1400) in drv_scroll.clicks
+
+
+def test_six_session_price_scroll_blind_guard_calibration_and_watch_timer(tmp_path, monkeypatch):
+    """验证 6 场挤压票档下滑、盲打防错位旧坐标、下滑校准及定时转监控计时重置。"""
+    from damai_appium import calibration
+
+    # 1. 选票页票档与加号被 6 个场次挤在底边时，自动下滑露出完整票档并完成 3 张购买
+    squeezed_sku_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[0,984][1216,2184]">
+          <node index="0" clickable="true" enabled="true" bounds="[74,984][1142,1184]" />
+          <node index="1" clickable="true" enabled="true" bounds="[74,1184][1142,1384]" />
+          <node index="2" selected="true" clickable="true" enabled="true" bounds="[74,1384][1142,1584]" />
+          <node index="3" clickable="true" enabled="true" bounds="[74,1584][1142,1784]" />
+          <node index="4" clickable="true" enabled="true" bounds="[74,1784][1142,1984]" />
+          <node index="5" clickable="true" enabled="true" bounds="[74,1984][1142,2184]" />
+        </node>
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,2352][1216,2584]">
+          <node index="0" text="内场1680元" clickable="true" enabled="true" bounds="[74,2352][645,2552]" />
+          <node index="1" text="看台980元" clickable="true" enabled="true" bounds="[74,2552][647,2584]" />
+        </node>
+      </node>
+    </hierarchy>"""
+    scrolled_sku_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[0,400][1216,900]">
+          <node index="2" selected="true" clickable="true" enabled="true" bounds="[74,400][1142,600]" />
+        </node>
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,950][1216,1700]">
+          <node index="0" text="内场1680元" clickable="true" enabled="true" bounds="[74,980][580,1120]" />
+          <node index="1" text="看台980元" clickable="true" enabled="true" bounds="[620,980][1120,1120]" />
+          <node index="2" text="看台680元" clickable="true" enabled="true" bounds="[74,1160][580,1300]" />
+        </node>
+        <node index="2" text="1" resource-id="cn.damai:id/tv_num" bounds="[860,1800][920,1860]" />
+        <node index="3" text="+" resource-id="cn.damai:id/img_jia" clickable="true" enabled="true" bounds="[940,1800][1000,1860]" />
+        <node index="4" text="确定" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    confirm_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" bounds="[100,100][400,180]" />
+        <node index="1" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+
+    # 预先写入一条旧的错位 price_xy=(360, 1410)（正处于场次区内）验证盲打不会误点它，而是下滑后点 (327, 1230)
+    cal_file = tmp_path / "cal_6_sessions.json"
+    calibration.save_calibration_profile(
+        calibration.CalibrationProfile(
+            show_key="汪苏泷|深圳",
+            city="深圳",
+            date="2026-12-27",
+            date_index=2,
+            price="看台680元",
+            price_index=2,
+            date_xy=(608, 1484),
+            price_xy=(360, 1410),
+            confirm_xy=(925, 2475),
+        ),
+        path=cal_file,
+    )
+
+    class SqueezedPriceDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([squeezed_sku_xml, squeezed_sku_xml, scrolled_sku_xml, confirm_xml, PAYMENT_XML])
+            self.swipes: list[tuple[int, int, int, int]] = []
+
+        def swipe(self, sx, sy, ex, ey, duration=0.12):
+            self.swipes.append((sx, sy, ex, ey))
+
+    drv_sq = SqueezedPriceDriver()
+    cfg_sq = TicketConfig(
+        keyword="汪苏泷",
+        city="深圳",
+        date="2026-12-27",
+        price="看台680元",
+        users=["Attendee1", "Attendee2", "Attendee3"],
+        blind_turbo=True,
+        preset_users=True,
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path=str(cal_file),
+    )
+    res_sq = DamaiU2Bot(cfg_sq, driver=drv_sq, sleep_fn=lambda _: None, debug_dump_path=None).run()
+    assert res_sq.status == RunStatus.REACHED_PAYMENT
+    assert len(drv_sq.swipes) == 1
+    assert (360, 1410) not in drv_sq.clicks
+    assert (327, 1230) in drv_sq.clicks
+    assert drv_sq.clicks.count((970, 1830)) == 2  # 从 1 张加到 3 张需点 2 次 +
+
+    # 2. 离线校准在票档被挤底时自动下滑并保存真实 price_index=2 与 plus_xy
+    cal_out = tmp_path / "cal_out.json"
+    monkeypatch.setattr(
+        calibration,
+        "load_config",
+        lambda _p=None: TicketConfig(keyword="汪苏泷", city="深圳", date="2026-12-27", date_index=2, price="看台680元"),
+    )
+
+    class CalSwipeDriver(FakeU2Driver):
+        def __init__(self):
+            super().__init__([squeezed_sku_xml, scrolled_sku_xml])
+            self.swipes = 0
+
+        def swipe(self, *_args, **_kwargs):
+            self.swipes += 1
+
+    drv_cal = CalSwipeDriver()
+    assert calibration.run_calibrate(calibration_path=cal_out, driver=drv_cal) == 0
+    assert drv_cal.swipes == 1
+    saved_p = calibration.load_calibration_store(cal_out)["汪苏泷|深圳"]
+    assert saved_p.date_index == 2
+    assert saved_p.price_index == 2
+    assert saved_p.plus_xy == (970, 1830)
+
+    # 3. 定时开抢 + --watch 联动：倒计时等待时间不计入 watch_max_minutes
+    cur_t = {"v": 100.0}
+    detail_soldout_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="缺货登记" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl" clickable="true" enabled="false" bounds="[500,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+
+    class WatchAfterScheduleBot(DamaiU2Bot):
+        def wait_until_start_time(self, *, steps=None, metrics=None):
+            # 模拟等待了 120 秒直到开抢（超过 watch_max_minutes=1 分钟）
+            cur_t["v"] += 120.0
+
+    def adv_sleep(sec: float) -> None:
+        cur_t["v"] += max(sec, 0.1)
+
+    watch_bot = WatchAfterScheduleBot(
+        TicketConfig(
+            start_time="2099-01-01 13:00:00",
+            watch_mode=True,
+            watch_interval_sec=10.0,
+            watch_max_minutes=1.0,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=FakeU2Driver([detail_soldout_xml] * 20),
+        sleep_fn=adv_sleep,
+        time_fn=lambda: cur_t["v"],
+        mono_fn=lambda: cur_t["v"],
+        debug_dump_path=None,
+    )
+    res_watch = watch_bot.run()
+    assert res_watch.metrics.get("watch_rounds", 0) >= 2
+
+
+def test_step_timestamps_and_first_attempt_snapshot_preserved(tmp_path, capsys):
+    """验证开抢步骤打印带 [+...ms] 相对时间戳，且连续失败时首枪 XML 不被后续轮次覆盖。"""
+    soldout_xml_1 = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="立即预订" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl" clickable="true" enabled="true" bounds="[500,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    sku_soldout_1 = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="ROUND_ONE_MARKER" bounds="[100,200][500,280]" />
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,900][1216,1300]">
+          <node index="0" text="看台680元 缺货登记" clickable="true" enabled="true" bounds="[74,920][580,1060]" />
+        </node>
+      </node>
+    </hierarchy>"""
+    sku_soldout_2 = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="ROUND_TWO_MARKER" bounds="[100,200][500,280]" />
+        <node index="1" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,900][1216,1300]">
+          <node index="0" text="看台680元 缺货登记" clickable="true" enabled="true" bounds="[74,920][580,1060]" />
+        </node>
+      </node>
+    </hierarchy>"""
+
+    mono_val = [100.0]
+
+    def tick_mono() -> float:
+        mono_val[0] += 0.015
+        return mono_val[0]
+
+    dump_file = tmp_path / "last_failed_page.xml"
+    cfg = TicketConfig(
+        city="深圳",
+        price="看台680元",
+        max_retries=2,
+        sound_alert=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver([soldout_xml_1, sku_soldout_1, soldout_xml_1, sku_soldout_2])
+    res = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        sleep_fn=lambda _: None,
+        mono_fn=tick_mono,
+        debug_dump_path=dump_file,
+    ).run()
+
+    assert res.status == RunStatus.SOLD_OUT
+    out = capsys.readouterr().out
+    assert "-> [+" in out
+    assert "ms] 点击购票按钮" in out
+    # steps 文本本身保持干净无时间戳前缀
+    assert res.steps and not any(s.startswith("[+") for s in res.steps)
+
+    first_file = tmp_path / "first_attempt_failed.xml"
+    assert first_file.exists() and dump_file.exists()
+    assert "ROUND_ONE_MARKER" in first_file.read_text(encoding="utf-8")
+    assert "ROUND_TWO_MARKER" in dump_file.read_text(encoding="utf-8")
+
+
+def test_real_damai_qty_zhang_blank_confirm_channel_and_minus_guard():
+    """验证真机 '3张' 识别、总价反推、空文本确认按钮解锁、频道页归类与超额减号防爆。"""
+    from damai_appium.matcher import get_selected_ticket_count, is_sku_unlocked_for_purchase
+
+    # 1. 解析 "3张" / "1张" 及缺失 tv_num 时的底部总价反推
+    xml_3zhang = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,900][1216,1300]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[74,920][580,1060]" />
+        </node>
+        <node index="1" text="3张" resource-id="cn.damai:id/tv_num" bounds="[892,2230][970,2296]" />
+        <node index="2" text="" resource-id="cn.damai:id/img_jia" clickable="true" enabled="true" bounds="[1023,2214][1121,2312]" />
+        <node index="3" text="2040" resource-id="cn.damai:id/tv_price" bounds="[100,2438][252,2522]" />
+        <node index="4" text="" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[756,2402][1142,2556]" />
+      </node>
+    </hierarchy>"""
+    nodes_3 = parse_hierarchy_xml(xml_3zhang)
+    assert get_selected_ticket_count(nodes_3) == 3
+    btn_3 = is_sku_unlocked_for_purchase(nodes_3)
+    assert btn_3 is not None and btn_3.resource_id == "cn.damai:id/btn_buy_view"
+
+    # 纯加载空帧（既无 tv_num/img_jia 又无 tv_price）即使有空 btn_buy_view 也不得误判解锁
+    xml_loading_empty = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,900][1216,1300]">
+          <node index="0" text="" clickable="true" enabled="true" bounds="[74,920][580,1060]" />
+        </node>
+        <node index="1" text="" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[756,2402][1142,2556]" />
+      </node>
+    </hierarchy>"""
+    assert is_sku_unlocked_for_purchase(parse_hierarchy_xml(xml_loading_empty)) is None
+
+    # 缺失 tv_num 时通过 2040 / 680 反推出 3 张
+    xml_price_ratio = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="2040" resource-id="cn.damai:id/tv_price" bounds="[100,2438][252,2522]" />
+      </node>
+    </hierarchy>"""
+    assert get_selected_ticket_count(parse_hierarchy_xml(xml_price_ratio), unit_price=680.0) == 3
+
+    # 2. 频道页（含 channel_search_text 与 预约抢票）不得误判为 DETAIL_PAGE
+    channel_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="刘德华巡演成都站" resource-id="cn.damai:id/channel_search_text" bounds="[434,178][802,232]" />
+        <node index="1" text="预约抢票" resource-id="cn.damai:id/tv_sale_status" bounds="[1089,998][1174,1047]" />
+        <node index="2" text="黎明ROBBABA演唱会2026 - 深圳站" resource-id="cn.damai:id/homepage_project_item_title" bounds="[84,1620][307,1732]" />
+      </node>
+    </hierarchy>"""
+    assert detect_page_state(parse_hierarchy_xml(channel_xml)) == PageState.HOME_OR_MINE_PAGE
+
+    # 3. 攻略预填 tv_num='3张' + 空文本 btn_buy_view：第 0 帧直接单点确定，零加号点击
+    confirm_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认订单" bounds="[100,100][400,180]" />
+        <node index="1" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+      </node>
+    </hierarchy>"""
+    drv_preset = FakeU2Driver([xml_3zhang, xml_3zhang, confirm_xml, PAYMENT_XML])
+    res_preset = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            price="看台680元",
+            price_index=0,
+            users=["Attendee1", "Attendee2", "Attendee3"],
+            blind_turbo=True,
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv_preset,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    ).run()
+    assert res_preset.status == RunStatus.REACHED_PAYMENT
+    assert (1072, 2263) not in drv_preset.clicks  # 绝不点加号
+    assert (949, 2479) in drv_preset.clicks      # 直接单点确定
+
+    # 4. 超额防爆保护：当前意外变成 '4张' 且目标只要 3 张时，先点 1 次减号 img_jian 减回 3 张再确定
+    xml_4zhang = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[0,900][1216,1300]">
+          <node index="0" text="看台680元" clickable="true" enabled="true" bounds="[74,920][580,1060]" />
+        </node>
+        <node index="1" text="" resource-id="cn.damai:id/img_jian" clickable="true" enabled="true" bounds="[741,2214][839,2312]" />
+        <node index="2" text="4张" resource-id="cn.damai:id/tv_num" bounds="[892,2230][970,2296]" />
+        <node index="3" text="" resource-id="cn.damai:id/img_jia" clickable="true" enabled="true" bounds="[1023,2214][1121,2312]" />
+        <node index="4" text="2720" resource-id="cn.damai:id/tv_price" bounds="[100,2438][252,2522]" />
+        <node index="5" text="" resource-id="cn.damai:id/btn_buy_view" clickable="true" enabled="true" bounds="[756,2402][1142,2556]" />
+      </node>
+    </hierarchy>"""
+    drv_minus = FakeU2Driver([xml_4zhang, xml_4zhang, confirm_xml, PAYMENT_XML])
+    res_minus = DamaiU2Bot(
+        TicketConfig(
+            city="深圳",
+            price="看台680元",
+            price_index=0,
+            users=["Attendee1", "Attendee2", "Attendee3"],
+            blind_turbo=True,
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv_minus,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    ).run()
+    assert res_minus.status == RunStatus.REACHED_PAYMENT
+    assert drv_minus.clicks.count((790, 2263)) == 1   # 自动点 1 次减号
+    assert (1072, 2263) not in drv_minus.clicks      # 不点加号
+    assert (949, 2479) in drv_minus.clicks           # 再点确定
+
+
+def test_default_sku_standby_enabled_600ms_and_no_standby_flag(monkeypatch):
+    """验证默认开启 sku_standby=True 与 600ms 兜底阈值，且 --no-sku-standby 可显式关闭。"""
+    cfg = load_config()
+    assert cfg.sku_standby is True
+    assert cfg.sku_standby_fallback_ms == 600
+
+    captured: dict[str, TicketConfig] = {}
+
+    class StubBot:
+        def __init__(self, c, **_kw):
+            captured["cfg"] = c
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+    assert cli.main_buy(["--price", "看台680元", "--no-sku-standby"]) == 0
+    assert captured["cfg"].sku_standby is False
+
+
+
+
