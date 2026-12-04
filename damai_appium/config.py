@@ -163,6 +163,7 @@ class TicketConfig:
     watch_mode: bool = False
     watch_interval_sec: float = 2.0
     watch_max_minutes: float = 30.0
+    stay_on_confirm: bool = False
 
     @property
     def effective_ticket_count(self) -> int:
@@ -285,6 +286,7 @@ class TicketConfig:
             watch_mode=bool(raw.get("watch_mode", False)),
             watch_interval_sec=float(raw.get("watch_interval_sec", 2.0)),
             watch_max_minutes=float(raw.get("watch_max_minutes", 30.0)),
+            stay_on_confirm=bool(raw.get("stay_on_confirm", False)),
         )
         cfg.validate()
         return cfg

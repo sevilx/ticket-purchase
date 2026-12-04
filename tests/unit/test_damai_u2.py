@@ -5017,6 +5017,194 @@ def test_order_wait_loop_guards_attendee_picker_and_watch_fast_retries_early_fai
     assert 1.5 <= sleeps[1] <= 2.5
 
 
+def test_attendee_checkbox_prefers_safe_row_container_over_edge_checkbox():
+    """验证复选框贴近屏幕右缘（x2>=1000）时优先返回整行安全点击卡片，彻底避开侧滑防误触区。"""
+    from damai_appium.matcher import find_attendee_checkbox_state
+
+    row_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="确认购买" resource-id="cn.damai:id/order_activity_title" clickable="false" bounds="[196,137][1216,289]" />
+        <node index="1" resource-id="cn.damai:id/recycler_main" clickable="false" bounds="[0,1435][1216,2375]">
+          <node index="0" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+            <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1456][242,1522]" />
+            <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="false" enabled="true" bounds="[1065,1456][1142,1533]" />
+          </node>
+          <node index="1" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1606][1142,1777]">
+            <node index="0" text="Attendee2" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1627][242,1693]" />
+            <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[1065,1627][1142,1704]" />
+          </node>
+        </node>
+      </node>
+    </hierarchy>"""
+    nodes = parse_hierarchy_xml(row_xml)
+    u1 = next(n for n in nodes if n.text == "Attendee1")
+    u2 = next(n for n in nodes if n.text == "Attendee2")
+
+    checked1, target1 = find_attendee_checkbox_state(nodes, u1)
+    assert checked1 is False
+    assert target1 is not None and target1.resource_id == "cn.damai:id/layout_main"
+    assert target1.center == (608, 1520)
+
+    checked2, target2 = find_attendee_checkbox_state(nodes, u2)
+    assert checked2 is True
+    assert target2 is not None and target2.resource_id == "cn.damai:id/layout_main"
+
+
+def test_stay_on_confirm_never_backs_out_patches_users_and_reaches_payment():
+    """验证 --stay-on-confirm 确认页坚守模式绝不退回选票页、自动补勾并复核观演人，且非坚守模式支持点击 tv_goback。"""
+
+    def make_real_confirm_xml(u1_checked: bool) -> str:
+        c1 = "true" if u1_checked else "false"
+        return f"""<hierarchy rotation="0">
+          <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+            <node index="0" text="" resource-id="cn.damai:id/tv_goback" clickable="true" enabled="true" bounds="[0,135][196,289]" />
+            <node index="1" text="确认购买" resource-id="cn.damai:id/order_activity_title" clickable="false" bounds="[196,137][1216,289]" />
+            <node index="2" resource-id="cn.damai:id/recycler_main" clickable="false" bounds="[0,1435][1216,2375]">
+              <node index="0" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+                <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1456][242,1522]" />
+                <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="{c1}" enabled="true" bounds="[1065,1456][1142,1533]" />
+              </node>
+              <node index="1" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1606][1142,1777]">
+                <node index="0" text="Attendee2" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1627][242,1693]" />
+                <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[1065,1627][1142,1704]" />
+              </node>
+              <node index="2" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1777][1142,1948]">
+                <node index="0" text="Attendee3" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1798][242,1864]" />
+                <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[1065,1798][1142,1875]" />
+              </node>
+              <node index="3" resource-id="cn.damai:id/layout_main" clickable="true" enabled="true" bounds="[74,1948][1142,2119]">
+                <node index="0" text="Attendee4" resource-id="cn.damai:id/text_name" clickable="false" bounds="[74,1969][242,2035]" />
+                <node index="1" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[1065,1969][1142,2046]" />
+              </node>
+            </node>
+            <node index="3" text="立即提交" clickable="true" enabled="true" bounds="[687,2403][1142,2557]" />
+          </node>
+        </hierarchy>"""
+
+    confirm_u1_false = make_real_confirm_xml(False)
+    confirm_all_true = make_real_confirm_xml(True)
+    congestion_both_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="当前排队人数太多啦，请稍后再试" clickable="false" bounds="[160,900][1000,1020]" />
+        <node index="1" text="返回重新选购" resource-id="cn.damai:id/damai_theme_dialog_cancel_btn" clickable="true" enabled="true" bounds="[200,1300][520,1400]" />
+        <node index="2" text="继续尝试" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[600,1300][920,1400]" />
+      </node>
+    </hierarchy>"""
+
+    class GuardPressDriver(FakeU2Driver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.presses: list[str] = []
+
+        def press(self, key: str) -> None:
+            self.presses.append(key)
+
+    # 1) _refresh_for_restock 行为差异验证
+    # 1a. stay_on_confirm=True：确认页不点 tv_goback 也不按 back；拥堵弹窗点“继续尝试”(760, 1350) 不点“返回重新选购”(360, 1350)
+    stay_refresh_drv = GuardPressDriver([confirm_all_true])
+    stay_refresh_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", stay_on_confirm=True, humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=stay_refresh_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    stay_refresh_bot._last_xml = confirm_all_true
+    stay_refresh_bot._refresh_for_restock()
+    assert stay_refresh_drv.clicks == []
+    assert stay_refresh_drv.presses == []
+
+    stay_cong_drv = GuardPressDriver([congestion_both_xml])
+    stay_cong_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", stay_on_confirm=True, humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=stay_cong_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    stay_cong_bot._last_xml = congestion_both_xml
+    stay_cong_bot._refresh_for_restock()
+    assert (760, 1350) in stay_cong_drv.clicks
+    assert (360, 1350) not in stay_cong_drv.clicks
+
+    # 1b. stay_on_confirm=False：确认页点击左上角 cn.damai:id/tv_goback (98, 212)
+    normal_refresh_drv = GuardPressDriver([confirm_all_true])
+    normal_refresh_bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", stay_on_confirm=False, humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=normal_refresh_drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    normal_refresh_bot._last_xml = confirm_all_true
+    normal_refresh_bot._refresh_for_restock()
+    assert (98, 212) in normal_refresh_drv.clicks
+
+    # 2) stay_on_confirm=True 完整回流链路：首帧不盲打跳过核验，先安全点行容器 (608, 1520) 补勾并复核生效，再温和提交直到进收银台
+    t_s = {"v": 500.0}
+
+    def stay_sleep(sec: float) -> None:
+        t_s["v"] += max(sec, 0.2)
+
+    drv_flow = GuardPressDriver(
+        [
+            confirm_u1_false,     # R1 foreground
+            confirm_u1_false,     # R1 date step skip
+            confirm_u1_false,     # R1 order_confirm 进入 -> 补勾 Attendee1 (608, 1520)
+            confirm_all_true,     # R1 复核抓帧确认 Attendee1 已选中 -> 点立即提交 (914, 2480)
+            congestion_both_xml,  # R1 突围遇拥堵弹窗 -> 点继续尝试 (760, 1350)
+            confirm_all_true,     # R1 消除后重击提交 (914, 2480)
+            PAYMENT_XML,          # R1 成功进入付款收银台
+        ]
+    )
+    bot_flow = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            users=["Attendee1", "Attendee2", "Attendee3", "Attendee4"],
+            preset_users=True,
+            blind_turbo=True,
+            stay_on_confirm=True,
+            watch_mode=True,
+            watch_interval_sec=1.5,
+            humanize_tap=False,
+            sound_alert=False,
+            congestion_retry_seconds=10.0,
+            calibration_path="",
+        ),
+        driver=drv_flow,
+        sleep_fn=stay_sleep,
+        time_fn=lambda: t_s["v"],
+        mono_fn=lambda: t_s["v"],
+        debug_dump_path=None,
+    )
+    res_flow = bot_flow.run()
+    assert res_flow.status == RunStatus.REACHED_PAYMENT
+    assert drv_flow.presses == []
+    assert (98, 212) not in drv_flow.clicks
+    assert (360, 1350) not in drv_flow.clicks
+    assert drv_flow.clicks.index((608, 1520)) < drv_flow.clicks.index((914, 2480))
+    assert all(y not in (1691, 1862, 2033) for _, y in drv_flow.clicks)
+
+
+def test_cli_stay_on_confirm_flag_sets_config_and_enables_watch(monkeypatch, capsys):
+    """验证 --stay-on-confirm CLI 参数自动开启 stay_on_confirm 与 watch_mode 并关闭 sku_standby。"""
+    captured: dict[str, TicketConfig] = {}
+
+    class StubBot:
+        def __init__(self, c, **_kw):
+            captured["cfg"] = c
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+    rc = cli.main_buy(["--price", "看台680元", "--stay-on-confirm"])
+    assert rc == 0
+    assert captured["cfg"].stay_on_confirm is True
+    assert captured["cfg"].watch_mode is True
+    assert captured["cfg"].sku_standby is False
+    out = capsys.readouterr().out
+    assert "确认页坚守=开启" in out
+
+
+
 
 
 

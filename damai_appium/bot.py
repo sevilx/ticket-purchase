@@ -2507,7 +2507,49 @@ class DamaiU2Bot:
                 if not self.config.turbo_mode and not rescue_mode:
                     self._sleep(0.15)
                 self._record_step(steps, f"{label_prefix}勾选观演人：{user_name}")
+
+        # 确认页坚守模式下若发生过点击勾选，等待大麦 UI 更新后再复核一遍防止边缘或动画未生效导致漏勾
+        if self.config.stay_on_confirm and selected_count > 0:
+            self._sleep(0.08)
+            nodes = self._dump_nodes()
+            still_unchecked = self._find_visible_unchecked_users(nodes)
+            if still_unchecked:
+                for u_name, u_target in still_unchecked:
+                    self._click_node(u_target)
+                    selected_count += 1
+                    self._record_step(steps, f"{label_prefix}复核补勾未生效观演人：{u_name}")
+                self._sleep(0.08)
+                nodes = self._dump_nodes()
         return nodes, selected_count, None
+
+    def _next_confirm_retry_wait_sec(self) -> float:
+        """计算确认页提交失败后的下一次补击间隔：坚守模式采用温和防风控间隔，常规开抢极速退避。"""
+        if self.config.stay_on_confirm:
+            base_gap = max(0.8, self.config.watch_interval_sec)
+            return round(base_gap * self._rng.uniform(0.75, 1.25), 2)
+        return 0.35 + self._rng.uniform(0.0, 0.15)
+
+    def _patch_visible_unchecked_users(
+        self,
+        nodes: list[UiNode],
+        steps: list[str],
+        metrics: dict[str, Any],
+    ) -> list[UiNode]:
+        """确认页坚守模式下若发现可见观演人变为未选中状态，立刻补勾并刷新界面节点。"""
+        if not (self.config.stay_on_confirm and self.config.users):
+            return nodes
+        missing = self._find_visible_unchecked_users(nodes)
+        if not missing:
+            return nodes
+        for u_name, u_target in missing:
+            self._click_node(u_target)
+            self._record_step(steps, f"[确认页坚守] 补勾未选观演人：{u_name}")
+        metrics["preset_users_rescued"] = True
+        metrics["preset_users_rescued_count"] = (
+            int(metrics.get("preset_users_rescued_count", 0)) + len(missing)
+        )
+        self._sleep(0.08)
+        return self._dump_nodes()
 
     def _try_rescue_preset_users_and_resubmit(
         self,
@@ -2591,6 +2633,9 @@ class DamaiU2Bot:
             if self._dismiss_congestion_or_notice(nodes, steps, metrics):
                 continue
             if state == PageState.ORDER_CONFIRM_PAGE:
+                # 确认页坚守回流模式下绝不盲打跳过核验，交由后续完整核验补齐并确认勾选生效再提交
+                if self.config.stay_on_confirm:
+                    break
                 missing_visible = (
                     self._find_visible_unchecked_users(nodes)
                     if self.config.preset_users and self.config.users
@@ -2669,21 +2714,27 @@ class DamaiU2Bot:
                 metrics=metrics,
             )
 
-        # 勾选观演人（开启 preset_users 时首轮直冲提交，若连撞退避仍卡确认页则自动触发补选救援）
-        if self.config.preset_users:
+        # 勾选观演人（坚守模式强制逐一核验并复核勾选生效；普通预设模式首轮直冲提交）
+        if self.config.preset_users and not self.config.stay_on_confirm:
             self._record_step(steps, "跳过观演人勾选（preset_users=true，信任大麦预选）")
         else:
-            nodes, _, early_fail = self._select_missing_users(
+            stay_mode = bool(self.config.stay_on_confirm)
+            nodes, selected_now, early_fail = self._select_missing_users(
                 drv,
                 nodes,
                 steps,
                 metrics,
-                fail_on_missing=True,
-                label_prefix="",
-                rescue_mode=False,
+                fail_on_missing=not stay_mode,
+                label_prefix="[确认页坚守] " if stay_mode else "",
+                rescue_mode=stay_mode,
             )
             if early_fail is not None:
                 return early_fail
+            if stay_mode and selected_now > 0:
+                metrics["preset_users_rescued"] = True
+                metrics["preset_users_rescued_count"] = (
+                    int(metrics.get("preset_users_rescued_count", 0)) + selected_now
+                )
 
         # 记录提交按钮坐标供离线校准增量落盘（即使处于 dry_run 也可提前记录 submit_xy）
         if not metrics.get("order_fast_commit"):
@@ -2739,7 +2790,7 @@ class DamaiU2Bot:
         check_interval = 0.08 if self.config.turbo_mode else 0.35
         submit_watch_since = watcher.now() if watcher is not None else None
         last_submit_mono = self._mono()
-        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+        next_retry_wait_sec = self._next_confirm_retry_wait_sec()
         rescued_preset_users = False
 
         while self._time() < pay_deadline:
@@ -2791,6 +2842,8 @@ class DamaiU2Bot:
                         metrics=metrics,
                     )
                 if after_state == PageState.ORDER_CONFIRM_PAGE:
+                    # 确认页坚守模式下，每次重击提交前先确认可见观演人无漏勾
+                    after_nodes = self._patch_visible_unchecked_users(after_nodes, steps, metrics)
                     # 连续拥堵弹窗达到 4 次且消除后回到确认页时，立刻先触发深度补选再重击提交
                     if (
                         self.config.preset_users
@@ -2801,12 +2854,13 @@ class DamaiU2Bot:
                         rescued_preset_users = True
                         if self._try_rescue_preset_users_and_resubmit(drv, after_nodes, steps, metrics):
                             last_submit_mono = self._mono()
-                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                            next_retry_wait_sec = self._next_confirm_retry_wait_sec()
                             continue
                     retry_submit = self._find_submit_button(after_nodes)
                     if retry_submit is not None:
                         self._click_node(retry_submit)
                         last_submit_mono = self._mono()
+                        next_retry_wait_sec = self._next_confirm_retry_wait_sec()
                         self._record_step(steps, f"拥堵消除后重击提交：{retry_submit.combined_text}")
                 continue
 
@@ -2845,22 +2899,23 @@ class DamaiU2Bot:
                     rescued_preset_users = True
                     if self._try_rescue_preset_users_and_resubmit(drv, nodes, steps, metrics):
                         last_submit_mono = self._mono()
-                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        next_retry_wait_sec = self._next_confirm_retry_wait_sec()
                         continue
 
                 now_mono = self._mono()
                 if (now_mono - last_submit_mono) >= next_retry_wait_sec:
+                    nodes = self._patch_visible_unchecked_users(nodes, steps, metrics)
                     retry_submit = self._find_submit_button(nodes)
                     if retry_submit is not None:
                         self._click_node(retry_submit)
                         last_submit_mono = self._mono()
-                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        next_retry_wait_sec = self._next_confirm_retry_wait_sec()
                         metrics["toast_submit_retries"] = int(metrics.get("toast_submit_retries", 0)) + 1
                         self._record_step(steps, f"[智能退避补点] 仍停留在确认页，重击提交：{retry_submit.combined_text}")
                     elif self.config.blind_turbo and self._cal_profile and self._cal_profile.submit_xy:
                         self._tap_calibrated_xy(self._cal_profile.submit_xy)
                         last_submit_mono = self._mono()
-                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        next_retry_wait_sec = self._next_confirm_retry_wait_sec()
                         metrics["toast_submit_retries"] = int(metrics.get("toast_submit_retries", 0)) + 1
                         self._record_step(steps, f"[智能退避补点] 仍停留在确认页，盲打重击提交：{self._cal_profile.submit_xy}")
 
@@ -2929,14 +2984,25 @@ class DamaiU2Bot:
     def _refresh_for_restock(self) -> None:
         """
         回流监控退回详情页刷新库存：
-        1. 若当前停在拥堵弹窗（CONGESTION_DIALOG），优先点击“返回重新选购”或取消按钮消除；
-        2. 若当前停在选票页或确认订单页，优先点击返回按钮（`cn.damai:id/title_back_btn`）或返回键，促使大麦重新拉取最新余票状态；
-        3. 若已在详情页（DETAIL_PAGE）或首页/我的页（HOME_OR_MINE_PAGE），绝不执行 back 操作。
+        1. 若开启 stay_on_confirm 坚守确认页模式：在确认页绝不点击返回或按 back；遇拥堵弹窗优先点“继续尝试/再试一次”消除并继续停留；
+        2. 常规回流模式遇拥堵弹窗（CONGESTION_DIALOG）优先点击“返回重新选购”或取消按钮消除；
+        3. 若当前停在选票页或确认订单页（非坚守），优先点击返回按钮（`title_back_btn` / `tv_goback`）或返回键，促使大麦重新拉取最新余票状态；
+        4. 若已在详情页（DETAIL_PAGE）或首页/我的页（HOME_OR_MINE_PAGE），绝不执行 back 操作。
         """
         try:
             nodes = parse_hierarchy_xml(self._last_xml) if self._last_xml else self._dump_nodes()
             state = detect_page_state(nodes)
             if state == PageState.CONGESTION_DIALOG:
+                if self.config.stay_on_confirm:
+                    confirm_btn = self._find_first_node(
+                        nodes,
+                        resource_ids=("cn.damai:id/damai_theme_dialog_confirm_btn",),
+                        texts=("继续尝试", "再试一次", "我知道了", "知道了", "确定"),
+                        text_contains=("继续尝试", "再试"),
+                    )
+                    if confirm_btn is not None and self._click_node(confirm_btn):
+                        self._sleep(0.2)
+                    return
                 cancel_btn = self._find_first_node(
                     nodes,
                     resource_ids=("cn.damai:id/damai_theme_dialog_cancel_btn",),
@@ -2951,10 +3017,12 @@ class DamaiU2Bot:
                     drv.press("back")
                     self._sleep(0.2)
                 return
+            if state == PageState.ORDER_CONFIRM_PAGE and self.config.stay_on_confirm:
+                return
             if state in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
                 back_btn = self._find_first_node(
                     nodes,
-                    resource_ids=("cn.damai:id/title_back_btn",),
+                    resource_ids=("cn.damai:id/title_back_btn", "cn.damai:id/tv_goback"),
                     texts=("返回",),
                 )
                 if back_btn is not None and self._click_node(back_btn):
@@ -3012,16 +3080,23 @@ class DamaiU2Bot:
                     )
 
                 self._refresh_for_restock()
-                # 开抢后黄金 10 秒窗口内若仅因页面异常/流程中断失败（非售罄），压缩重试等待至 0.2s
-                if elapsed_watch < 10.0 and res.status == RunStatus.FAILED:
+                # 开抢后黄金 10 秒窗口内（非确认页坚守）若仅因页面异常/流程中断失败（非售罄），压缩重试等待至 0.2s
+                if not self.config.stay_on_confirm and elapsed_watch < 10.0 and res.status == RunStatus.FAILED:
                     delay = 0.2
                 else:
                     delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
-                print(
-                    f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
-                    f"暂未放票，{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
-                    flush=True,
-                )
+                if self.config.stay_on_confirm:
+                    print(
+                        f"[确认页坚守 #{rounds} | 已坚守 {elapsed_watch:.1f}s] "
+                        f"保持停留在确认购买页继续蹲守回流，{delay:.2f}s 后继续提交...（按 Ctrl+C 随时安全退出）",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
+                        f"暂未放票，{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
+                        flush=True,
+                    )
                 self._sleep(delay)
         finally:
             self._is_watch_followup_round = False

@@ -918,5 +918,26 @@ def find_attendee_checkbox_state(
             best_cb = n
 
     if best_cb is not None:
-        return bool(best_cb.checked or best_cb.selected), best_cb
+        is_checked = bool(best_cb.checked or best_cb.selected)
+        # 若复选框贴近屏幕最右缘（x2 >= 1000 易被全面屏侧滑手势或防误触吞点），优先返回整行可点击卡片容器中段
+        if best_cb.bounds is not None and best_cb.bounds[2] >= 1000 and best_cb.center is not None:
+            cx, cy = best_cb.center
+            best_row: UiNode | None = None
+            best_area = 10**9
+            for n in nodes:
+                if _is_system_ui(n) or not n.clickable or n.bounds is None:
+                    continue
+                x1, y1, x2, y2 = n.bounds
+                w = x2 - x1
+                h = y2 - y1
+                if w < 400 or h <= 0 or h > 280:
+                    continue
+                if x1 <= ux <= x2 and y1 <= uy <= y2 and x1 <= cx <= x2 and y1 <= cy <= y2:
+                    area = w * h
+                    if area < best_area:
+                        best_area = area
+                        best_row = n
+            if best_row is not None:
+                return is_checked, best_row
+        return is_checked, best_cb
     return False, user_node

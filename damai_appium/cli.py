@@ -233,6 +233,11 @@ def main_buy(argv: list[str] | None = None) -> int:
         help="选票页守点原地刷新超时回退详情页阈值（毫秒，默认 600）",
         default=None,
     )
+    parser.add_argument(
+        "--stay-on-confirm",
+        action="store_true",
+        help="确认页坚守回流模式：停留在“确认购买”页绝不按返回退出，补齐观演人后按温和间隔持续提交直到进入付款页",
+    )
     parser.add_argument("--calibration-file", help="指定预校准档案文件路径", default=None)
     parser.add_argument(
         "--log-file",
@@ -303,12 +308,17 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.sku_standby = False
         if args.standby_fallback_ms is not None:
             cfg.sku_standby_fallback_ms = args.standby_fallback_ms
+        if args.stay_on_confirm:
+            cfg.stay_on_confirm = True
+            cfg.watch_mode = True
+            cfg.sku_standby = False
         if args.calibration_file is not None:
             cfg.calibration_path = args.calibration_file
         cfg.validate()
 
         mode_label = "盲打极速档" if cfg.blind_turbo else ("极速流水线" if cfg.turbo_mode else "标准模式")
         standby_label = f"开启(兜底{cfg.sku_standby_fallback_ms}ms)" if cfg.sku_standby else "关闭"
+        stay_label = " | 确认页坚守=开启" if cfg.stay_on_confirm else ""
         print(
             f"🎫 任务配置：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '不限'} | "
             f"日期={cfg.date or '不限'} | 票档={cfg.price or f'index={cfg.price_index}'} | "
@@ -316,7 +326,7 @@ def main_buy(argv: list[str] | None = None) -> int:
             f"模式={mode_label} | 选票守点={standby_label} | 预选观演人={'开启' if cfg.preset_users else '关闭'} | "
             f"严格核价={'开启' if cfg.strict_price_verify else '关闭'} | "
             f"回流监控={'开启' if cfg.watch_mode else '关闭'} | "
-            f"演练模式={'是' if cfg.dry_run else '否'}"
+            f"演练模式={'是' if cfg.dry_run else '否'}{stay_label}"
         )
         if cfg.start_time:
             print(
