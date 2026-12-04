@@ -55,6 +55,7 @@ from damai_appium.matcher import (
     get_show_title,
     get_viewport_size,
     get_visible_tap_point,
+    is_attendee_picker_sheet,
     is_sku_in_reserve_mode,
     is_sku_unlocked_for_purchase,
     parse_hierarchy_xml,
@@ -64,6 +65,32 @@ from damai_appium.vision import (
     enrich_container_nodes_with_ocr,
     ocr_recognize_nodes_with_meta,
     warmup_ocr_engine_async,
+)
+
+# 提示弹窗跳转型按钮关键词黑名单（绝不允许误点跳离选票流程）
+_NOTICE_REDIRECT_BUTTON_KEYWORDS: tuple[str, ...] = (
+    "预选",
+    "观演人",
+    "去设置",
+    "去完善",
+    "去添加",
+    "抢票攻略",
+    "立即预约",
+    "去实名",
+    "实名认证",
+)
+
+# 提示弹窗可安全点击的关闭类文案
+_NOTICE_SAFE_CLOSE_TEXTS: tuple[str, ...] = (
+    "我知道了",
+    "知道了",
+    "同意并继续",
+    "我已阅读",
+    "确认并知悉",
+    "关闭",
+    "暂不",
+    "取消",
+    "跳过",
 )
 
 
@@ -496,28 +523,70 @@ class DamaiU2Bot:
                 self._sleep(0.06 if self.config.turbo_mode else 0.2)
                 return True
 
-        if state == PageState.NOTICE_DIALOG:
-            btn = self._find_first_node(
-                nodes,
-                resource_ids=("cn.damai:id/damai_theme_dialog_confirm_btn",),
-                texts=("我知道了", "知道了", "同意并继续", "我已阅读", "确认并知悉"),
-            )
-            if btn is not None and self._click_node(btn):
-                self._record_step(steps, f"关闭提示弹窗：{btn.combined_text or btn.resource_id}")
+        if state in (PageState.NOTICE_DIALOG, PageState.UNKNOWN):
+            # 1) 若当前误入了“选择实名观演人”H5 预选页，立即按左上角返回或系统返回键退出，避免卡死或误判
+            if is_attendee_picker_sheet(nodes):
+                back_btn = self._find_first_node(
+                    nodes,
+                    resource_ids=("cn.damai:id/titlebar_left_btn", "cn.damai:id/title_back_btn"),
+                    texts=("返回",),
+                )
+                acted = bool(back_btn is not None and self._click_node(back_btn))
+                if not acted:
+                    drv = self._ensure_driver()
+                    if hasattr(drv, "press"):
+                        try:
+                            drv.press("back")
+                            acted = True
+                        except Exception:
+                            pass
+                if acted:
+                    self._record_step(steps, "退出误入的“选择实名观演人”页面，返回选票流程")
+                    self._sleep(0.1 if self.config.turbo_mode else 0.25)
+                    return True
+
+            # 2) 优先点击安全关闭文案按钮
+            safe_texts = _NOTICE_SAFE_CLOSE_TEXTS + (("继续尝试",) if state == PageState.UNKNOWN else ())
+            safe_btn = self._find_first_node(nodes, texts=safe_texts)
+            if safe_btn is not None and self._click_node(safe_btn):
+                self._record_step(steps, f"关闭提示弹窗：{safe_btn.combined_text or safe_btn.resource_id}")
                 self._sleep(0.1 if self.config.turbo_mode else 0.3)
                 return True
 
-        # 兼容极简未命中完整关键词但明确弹出“我知道了/确认并知悉”或主题弹窗确认按钮的提示框
-        if state == PageState.UNKNOWN:
-            notice_btn = self._find_first_node(
+            # 3) 对主题弹窗确认按钮进行跳转风险校验（如“预选实名观演人”绝不点确认，改点取消或按 back 关闭）
+            confirm_btn = self._find_first_node(
                 nodes,
                 resource_ids=("cn.damai:id/damai_theme_dialog_confirm_btn",),
-                texts=("我知道了", "知道了", "同意并继续", "我已阅读", "确认并知悉", "继续尝试"),
             )
-            if notice_btn is not None and self._click_node(notice_btn):
-                self._record_step(steps, f"关闭提示弹窗：{notice_btn.combined_text or notice_btn.resource_id}")
-                self._sleep(0.1 if self.config.turbo_mode else 0.3)
-                return True
+            if confirm_btn is not None:
+                btn_txt = confirm_btn.combined_text
+                if any(kw in btn_txt for kw in _NOTICE_REDIRECT_BUTTON_KEYWORDS):
+                    cancel_btn = self._find_first_node(
+                        nodes,
+                        resource_ids=(
+                            "cn.damai:id/damai_theme_dialog_cancel_btn",
+                            "cn.damai:id/iv_close",
+                            "cn.damai:id/close",
+                        ),
+                        texts=("取消", "暂不", "关闭", "跳过", "以后再说"),
+                    )
+                    closed = bool(cancel_btn is not None and self._click_node(cancel_btn))
+                    if not closed:
+                        drv = self._ensure_driver()
+                        if hasattr(drv, "press"):
+                            try:
+                                drv.press("back")
+                                closed = True
+                            except Exception:
+                                pass
+                    if closed:
+                        self._record_step(steps, f"避开引导按钮 '{btn_txt}'，已关闭提示弹窗")
+                        self._sleep(0.1 if self.config.turbo_mode else 0.3)
+                        return True
+                elif self._click_node(confirm_btn):
+                    self._record_step(steps, f"关闭提示弹窗：{btn_txt or confirm_btn.resource_id}")
+                    self._sleep(0.1 if self.config.turbo_mode else 0.3)
+                    return True
 
         return False
 
@@ -910,19 +979,24 @@ class DamaiU2Bot:
             self._record_step(steps, "[选票页守点] 已预切最近任务触发 onPause，等待零点瞬回")
 
     def _return_from_recents_to_damai(self, steps: list[str], metrics: dict[str, Any] | None = None) -> None:
-        """从最近任务单发 BACK（优先使用 logcat 零轮询监听 resumed 瞬时唤醒），触发大麦 onResume() 原地刷新。"""
+        """从最近任务免 BACK 直接将大麦已有任务栈拉回前台，触发 onResume() 原地刷新且绝不误关选票页。"""
         drv = self._ensure_driver()
         watcher = self._ensure_activity_watcher()
         watch_since = watcher.now() if watcher is not None else None
 
         tapper = getattr(drv, "_damai_fast_tapper", None)
         sent = False
-        if tapper is not None and hasattr(tapper, "keyevent"):
-            sent = bool(tapper.keyevent(4))
-        if not sent and hasattr(drv, "press"):
+        used_app_start = False
+        if tapper is not None and hasattr(tapper, "bring_to_front"):
             try:
-                drv.press("back")
+                sent = bool(tapper.bring_to_front(self.config.package_name))
+            except Exception:
+                sent = False
+        if not sent and hasattr(drv, "app_start"):
+            try:
+                drv.app_start(self.config.package_name, stop=False)
                 sent = True
+                used_app_start = True
             except Exception:
                 pass
 
@@ -955,13 +1029,13 @@ class DamaiU2Bot:
                     self._cached_initial_xml = xml_str
                     returned = True
                     break
-        if not returned and hasattr(drv, "app_start"):
+        if not returned and not used_app_start and hasattr(drv, "app_start"):
             try:
                 drv.app_start(self.config.package_name, stop=False)
             except Exception:
                 pass
         self._standby_recents_pre_switched = False
-        self._record_step(steps, "[选票页守点] 准点从最近任务切回大麦触发 onResume() 原地刷新")
+        self._record_step(steps, "[选票页守点] 准点拉回大麦前台触发 onResume() 原地刷新（免BACK防误退）")
 
     def wait_until_start_time(self, steps: list[str] | None = None, metrics: dict[str, Any] | None = None) -> None:
         """若配置了 start_time 且尚未到达/触发，结合大麦服务器校时与单调时钟自旋准点释放。"""
@@ -1448,6 +1522,34 @@ class DamaiU2Bot:
                 resource_ids=("cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",),
                 text_contains=("立即购买", "立即预订", "选座购买"),
             )
+            if (
+                buy_node is not None
+                and buy_node.resource_id == "cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+                and not buy_node.combined_text
+                and buy_node.bounds is not None
+            ):
+                bx1, by1, bx2, by2 = buy_node.bounds
+                inner_texts = " ".join(
+                    n.combined_text.strip()
+                    for n in nodes
+                    if n is not buy_node
+                    and n.package != "com.android.systemui"
+                    and n.combined_text.strip()
+                    and n.center is not None
+                    and bx1 <= n.center[0] <= bx2
+                    and by1 <= n.center[1] <= by2
+                )
+                if inner_texts and not any(k in inner_texts for k in ("立即购买", "立即预订", "选座购买", "去购票")):
+                    if ("缺货" in inner_texts or "已售罄" in inner_texts) and self.config.watch_mode:
+                        return RunResult(
+                            status=RunStatus.SOLD_OUT,
+                            message="详情页显示当前缺货/暂不可购，进入下一轮回流监控刷新。",
+                            steps=steps,
+                            metrics=metrics,
+                        )
+                    if any(k in inner_texts for k in ("即将开抢", "预约", "缺货", "已售罄")):
+                        buy_node = None
+
             if buy_node is not None:
                 txt = buy_node.combined_text
                 if (buy_node.is_unavailable or "缺货" in txt) and self.config.watch_mode:
@@ -2336,6 +2438,18 @@ class DamaiU2Bot:
             return True
         return False
 
+    def _find_visible_unchecked_users(self, nodes: list[UiNode]) -> list[tuple[str, UiNode]]:
+        """在当前界面已解析节点中（零抓树、零滑动）筛出明确处于未勾选状态的观演人。"""
+        unchecked: list[tuple[str, UiNode]] = []
+        for user_name in self.config.users:
+            user_node = self._find_first_node(nodes, texts=(user_name,), text_contains=(user_name,))
+            if user_node is None:
+                continue
+            is_checked, click_target = find_attendee_checkbox_state(nodes, user_node)
+            if not is_checked:
+                unchecked.append((user_name, click_target or user_node))
+        return unchecked
+
     def _select_missing_users(
         self,
         drv: Any,
@@ -2436,6 +2550,16 @@ class DamaiU2Bot:
             if self._dismiss_congestion_or_notice(nodes, steps, metrics):
                 continue
             if state == PageState.ORDER_CONFIRM_PAGE:
+                if self.config.preset_users and self.config.users:
+                    missing_visible = self._find_visible_unchecked_users(nodes)
+                    if missing_visible:
+                        for u_name, u_target in missing_visible:
+                            self._click_node(u_target)
+                            self._record_step(steps, f"[预设观演人首帧补漏] 自动勾选观演人：{u_name}")
+                        metrics["preset_users_rescued"] = True
+                        metrics["preset_users_rescued_count"] = (
+                            int(metrics.get("preset_users_rescued_count", 0)) + len(missing_visible)
+                        )
                 if (
                     self.config.blind_turbo
                     and self.config.preset_users
@@ -2635,11 +2759,14 @@ class DamaiU2Bot:
                             metrics=metrics,
                         )
 
-                # 开启 preset_users 时若连撞两次 Toast 退避补点仍卡确认页且无拥堵弹窗，检查并自动补选漏勾观演人
+                # 开启 preset_users 时若连撞 2 次 Toast 退避或 4 次拥堵弹窗仍卡确认页，检查并自动补选漏勾观演人
                 if (
                     self.config.preset_users
                     and not rescued_preset_users
-                    and int(metrics.get("toast_submit_retries", 0)) >= 2
+                    and (
+                        int(metrics.get("toast_submit_retries", 0)) >= 2
+                        or int(metrics.get("congestion_hits", 0)) >= 4
+                    )
                     and self.config.users
                 ):
                     rescued_preset_users = True

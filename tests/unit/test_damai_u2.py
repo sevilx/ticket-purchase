@@ -3059,7 +3059,8 @@ def test_sku_standby_refresh_fallback_and_top_hidden_perform_scroll(monkeypatch,
     assert hit_res.status == RunStatus.REACHED_PAYMENT
     assert hit_res.metrics.get("sku_standby_hit") is True
     assert standby_hit_drv.recents == 1
-    assert standby_hit_drv.backs == 1
+    assert standby_hit_drv.backs == 0
+    assert standby_hit_drv.app_starts == 1
     standby_hit_bot._print_performance_report(hit_res)
     assert "守点命中" in capsys.readouterr().out
 
@@ -3104,7 +3105,8 @@ def test_sku_standby_refresh_fallback_and_top_hidden_perform_scroll(monkeypatch,
     fb_res = fallback_bot.run()
     assert fb_res.status == RunStatus.REACHED_PAYMENT
     assert fb_res.metrics.get("sku_standby_fallback") is True
-    assert fallback_drv.backs == 2
+    assert fallback_drv.backs == 1
+    assert fallback_drv.app_starts == 1
     fallback_bot._print_performance_report(fb_res)
     assert "守点回退兜底" in capsys.readouterr().out
 
@@ -3386,7 +3388,7 @@ def test_recents_pre_trigger_smart_qty_combo_and_reconnect(monkeypatch):
     assert res_3b.status == RunStatus.REACHED_PAYMENT
     assert seq_calls[-1] == [(949, 2479)]
 
-    # 4. --sku-standby + start_time 完整触发 -300ms 预切最近任务(187) -> BACK(4) -> app_start 兜底拉回
+    # 4. --sku-standby + start_time 完整触发 -300ms 预切最近任务(187) -> 免 BACK(4) 直接拉回大麦前台
     key_calls.clear()
     launcher_xml = '<hierarchy rotation="0"><node index="0" package="com.android.launcher" bounds="[0,0][1216,2640]" /></hierarchy>'
     d_st = Combo3Driver([qty1_sku_xml, launcher_xml, launcher_xml, qty1_sku_xml, ORDER_CONFIRM_XML, PAYMENT_XML])
@@ -3434,7 +3436,7 @@ def test_recents_pre_trigger_smart_qty_combo_and_reconnect(monkeypatch):
     fake_clk_sync()
     res_st = bot_st.run()
     assert res_st.status == RunStatus.REACHED_PAYMENT
-    assert 187 in key_calls and 4 in key_calls
+    assert 187 in key_calls and 4 not in key_calls
     assert d_st.app_started == 1
 
 
@@ -4627,6 +4629,277 @@ def test_watch_followup_rounds_disable_blind_tap_and_standby_and_refresh_clears_
     # 仅 R1 准点触发瞬间盲打 1 次 blind_xy，R2 回流详情页绝不再盲打，R3 未解锁选票页绝不切最近任务
     assert watch_drv.clicks.count(blind_xy) == 1
     assert 187 not in watch_drv.keyevents
+
+
+def test_notice_dialog_avoids_redirect_button_like_preset_attendee():
+    """验证弹窗确认按钮为“预选实名观演人”等跳转文案时绝不点击，改点取消或 back；正常“确认并知悉”照常点击。"""
+
+    class PressNoticeDriver(FakeU2Driver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.presses: list[str] = []
+
+        def press(self, key: str) -> None:
+            self.presses.append(key)
+
+    # 1) 弹窗包含“预选实名观演人”confirm_btn + cancel_btn -> 必须避开确认按钮(600, 1250)而点取消或按 back
+    redirect_with_cancel_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="请提前预选观演人以加快下单" clickable="false" enabled="true" bounds="[120,900][1080,1040]" />
+        <node index="1" text="取消" resource-id="cn.damai:id/damai_theme_dialog_cancel_btn" clickable="true" enabled="true" bounds="[160,1200][460,1300]" />
+        <node index="2" text="预选实名观演人" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[560,1200][1040,1300]" />
+      </node>
+    </hierarchy>"""
+    drv_cancel = PressNoticeDriver([redirect_with_cancel_xml])
+    bot_cancel = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=drv_cancel,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    steps: list[str] = []
+    assert bot_cancel._dismiss_congestion_or_notice(parse_hierarchy_xml(redirect_with_cancel_xml), steps, {}) is True
+    assert (310, 1250) in drv_cancel.clicks
+    assert (800, 1250) not in drv_cancel.clicks
+
+    # 2) 仅存在“预选实名观演人”confirm_btn 且无取消按钮 -> 绝不点击它，改按 back 关闭弹窗
+    redirect_only_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="购票须知" clickable="false" enabled="true" bounds="[120,820][500,900]" />
+        <node index="1" text="预选实名观演人" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[300,1200][900,1320]" />
+      </node>
+    </hierarchy>"""
+    drv_back = PressNoticeDriver([redirect_only_xml])
+    bot_back = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=drv_back,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    assert bot_back._dismiss_congestion_or_notice(parse_hierarchy_xml(redirect_only_xml), [], {}) is True
+    assert drv_back.clicks == []
+    assert drv_back.presses == ["back"]
+
+    # 3) 正常“确认并知悉”提示框 -> 允许正常点击确认按钮
+    safe_notice_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="购票须知" clickable="false" enabled="true" bounds="[120,820][500,900]" />
+        <node index="1" text="确认并知悉" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[300,1200][900,1320]" />
+      </node>
+    </hierarchy>"""
+    drv_safe = PressNoticeDriver([safe_notice_xml])
+    bot_safe = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=drv_safe,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    assert bot_safe._dismiss_congestion_or_notice(parse_hierarchy_xml(safe_notice_xml), [], {}) is True
+    assert (600, 1260) in drv_safe.clicks
+
+
+def test_attendee_picker_h5_not_misclassified_as_order_confirm_and_auto_exits():
+    """验证大麦 H5“选择实名观演人”预选页绝不被误判为确认订单页，且会点击左上角返回自动退出。"""
+    h5_attendee_picker_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/titlebar_left_btn" clickable="true" enabled="true" bounds="[56,135][168,301]">
+          <node index="0" text="" resource-id="cn.damai:id/titlebar_button" clickable="false" bounds="[56,179][133,256]" />
+        </node>
+        <node index="1" text="选择实名观演人" clickable="false" enabled="true" bounds="[35,1088][448,1162]" />
+        <node index="2" text="查看支持证件类型" clickable="false" enabled="true" bounds="[444,1081][847,1172]" />
+        <node index="3" text="支持排序票数变动或库存不足时，将按排序顺序选择观演人" clickable="false" enabled="true" bounds="[66,1246][1148,1305]" />
+        <node index="4" text="Attendee1" clickable="false" enabled="true" bounds="[35,1536][196,1599]" />
+        <node index="5" text="新增观演人" class="android.widget.Button" clickable="true" enabled="true" bounds="[45,2352][591,2502]" />
+        <node index="6" text="确定" class="android.widget.Button" clickable="true" enabled="true" bounds="[626,2352][1169,2502]" />
+      </node>
+    </hierarchy>"""
+    nodes = parse_hierarchy_xml(h5_attendee_picker_xml)
+    assert detect_page_state(nodes) != PageState.ORDER_CONFIRM_PAGE
+
+    drv = FakeU2Driver([h5_attendee_picker_xml])
+    bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", humanize_tap=False, sound_alert=False, calibration_path=""),
+        driver=drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    steps: list[str] = []
+    assert bot._dismiss_congestion_or_notice(nodes, steps, {}) is True
+    assert (112, 218) in drv.clicks
+
+
+def test_standby_return_uses_bring_to_front_never_sends_back_key():
+    """验证 AdbFastTapper.bring_to_front 指令格式正确，且 _return_from_recents_to_damai 绝不发送 BACK 键。"""
+    from damai_appium.device import AdbFastTapper
+
+    sent_cmds: list[bytes] = []
+
+    class DummyConn:
+        def send(self, payload: bytes) -> None:
+            sent_cmds.append(payload)
+
+        def close(self) -> None:
+            pass
+
+    tapper = AdbFastTapper("dummy-serial")
+    tapper._conn = DummyConn()
+    assert tapper.bring_to_front("cn.damai") is True
+    cmd_str = sent_cmds[-1].decode("ascii")
+    assert "cmd activity start-activity" in cmd_str
+    assert "-p cn.damai" in cmd_str
+    assert "keyevent 4" not in cmd_str
+
+    class FrontOnlyDriver(FakeU2Driver):
+        def __init__(self, xml_seq):
+            super().__init__(xml_seq)
+            self.presses: list[str] = []
+            self.keyevents: list[int] = []
+            self.front_pkgs: list[str] = []
+            self.app_started = 0
+            self._damai_fast_tapper = self
+
+        def bring_to_front(self, pkg: str) -> bool:
+            self.front_pkgs.append(pkg)
+            return True
+
+        def keyevent(self, code: int) -> bool:
+            self.keyevents.append(code)
+            return True
+
+        def press(self, key: str) -> None:
+            self.presses.append(key)
+
+        def app_start(self, pkg: str, stop: bool = False) -> None:
+            self.app_started += 1
+
+    sku_pkg_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="场次" clickable="false" bounds="[40,300][200,360]" />
+        <node index="1" text="票档" clickable="false" bounds="[40,700][200,760]" />
+      </node>
+    </hierarchy>"""
+    drv = FrontOnlyDriver([sku_pkg_xml])
+    bot = DamaiU2Bot(
+        TicketConfig(price="看台680元", sku_standby=True, sound_alert=False, calibration_path=""),
+        driver=drv,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    steps: list[str] = []
+    bot._return_from_recents_to_damai(steps, {})
+    assert drv.front_pkgs == ["cn.damai"]
+    assert 4 not in drv.keyevents
+    assert "back" not in drv.presses
+    assert any("免BACK防误退" in s for s in steps)
+
+
+def test_preset_users_first_frame_patches_visible_unchecked_and_congestion_fallback():
+    """验证 --preset-users 在确认页首帧即顺手补选可见漏勾观演人后再点提交，且连撞 4 次拥堵弹窗也能触发深度上滑补选。"""
+
+    def make_confirm_4_xml(fourth_visible: bool, fourth_checked: bool) -> str:
+        c4 = "true" if fourth_checked else "false"
+        n4 = (
+            f'<node index="7" text="Attendee4" clickable="true" enabled="true" bounds="[80,760][360,840]" />'
+            f'<node index="8" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="{c4}" enabled="true" bounds="[980,760][1060,840]" />'
+            if fourth_visible
+            else ""
+        )
+        return f"""<hierarchy rotation="0">
+          <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+            <node index="0" text="确认订单" clickable="false" enabled="true" bounds="[40,100][300,180]" />
+            <node index="1" text="Attendee1" clickable="true" enabled="true" bounds="[80,400][360,480]" />
+            <node index="2" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,400][1060,480]" />
+            <node index="3" text="Attendee2" clickable="true" enabled="true" bounds="[80,520][360,600]" />
+            <node index="4" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,520][1060,600]" />
+            <node index="5" text="Attendee3" clickable="true" enabled="true" bounds="[80,640][360,720]" />
+            <node index="6" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,640][1060,720]" />
+            {n4}
+            <node index="9" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
+          </node>
+        </hierarchy>"""
+
+    # 1) 首帧可见漏勾 Attendee4 -> 必须在盲打提交 (925, 2475) 之前先勾选 (1020, 800)，且绝不点击 Attendee1~3
+    frame0_unchecked = make_confirm_4_xml(fourth_visible=True, fourth_checked=False)
+    drv_frame0 = FakeU2Driver([frame0_unchecked, frame0_unchecked, frame0_unchecked, PAYMENT_XML])
+    bot_frame0 = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            users=["Attendee1", "Attendee2", "Attendee3", "Attendee4"],
+            preset_users=True,
+            blind_turbo=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv_frame0,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    res_f0 = bot_frame0.run()
+    assert res_f0.status == RunStatus.REACHED_PAYMENT
+    assert res_f0.metrics.get("preset_users_rescued") is True
+    assert res_f0.metrics.get("preset_users_rescued_count") == 1
+    assert drv_frame0.clicks.index((1020, 800)) < drv_frame0.clicks.index((925, 2475))
+    assert all(y not in (440, 560, 680) for _, y in drv_frame0.clicks)
+
+    # 2) 首帧屏外漏勾 Attendee4，连撞 4 次“继续尝试”拥堵弹窗 -> 触发深度上滑补选并立即重击提交
+    offscreen_xml = make_confirm_4_xml(fourth_visible=False, fourth_checked=False)
+    after_swipe_xml = make_confirm_4_xml(fourth_visible=True, fourth_checked=False)
+    after_check_xml = make_confirm_4_xml(fourth_visible=True, fourth_checked=True)
+    congestion_retry_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" text="当前排队人数太多，系统繁忙请重试" clickable="false" bounds="[120,900][1040,1040]" />
+        <node index="1" text="继续尝试" resource-id="cn.damai:id/damai_theme_dialog_confirm_btn" clickable="true" enabled="true" bounds="[500,1260][860,1360]" />
+      </node>
+    </hierarchy>"""
+
+    clock_c = {"v": 300.0}
+
+    def slow_sleep(sec: float) -> None:
+        clock_c["v"] += max(sec, 0.05)
+
+    drv_cong = FakeU2Driver(
+        [
+            offscreen_xml,         # foreground
+            offscreen_xml,         # date step skip
+            offscreen_xml,         # order confirm 进入 -> 点提交
+            congestion_retry_xml,  # 第1次拥堵 -> 点继续尝试 (hits=1)
+            offscreen_xml,         # 重击提交
+            congestion_retry_xml,  # 第2次拥堵 -> hits=2
+            offscreen_xml,         # 重击提交
+            congestion_retry_xml,  # 第3次拥堵 -> hits=3
+            offscreen_xml,         # 重击提交
+            congestion_retry_xml,  # 第4次拥堵 -> hits=4
+            offscreen_xml,         # 拥堵消除后重击提交
+            offscreen_xml,         # 回到确认页看到 congestion_hits >= 4 -> 触发深度上滑补选
+            after_swipe_xml,       # swipe_ext("up") 后抓到 Attendee4 -> 点击 (1020, 800)
+            after_check_xml,       # 补选后立即抓树重击提交
+            PAYMENT_XML,           # 到达收银台
+        ]
+    )
+    bot_cong = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            users=["Attendee1", "Attendee2", "Attendee3", "Attendee4"],
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            congestion_retry_seconds=10.0,
+            calibration_path="",
+        ),
+        driver=drv_cong,
+        sleep_fn=slow_sleep,
+        time_fn=lambda: clock_c["v"],
+        mono_fn=lambda: clock_c["v"],
+        debug_dump_path=None,
+    )
+    res_c = bot_cong.run()
+    assert res_c.status == RunStatus.REACHED_PAYMENT
+    assert res_c.metrics.get("congestion_hits", 0) >= 4
+    assert res_c.metrics.get("preset_users_rescued") is True
+    assert "up" in drv_cong.swipes
+    assert (1020, 800) in drv_cong.clicks
+
 
 
 

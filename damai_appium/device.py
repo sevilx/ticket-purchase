@@ -196,6 +196,18 @@ class AdbFastTapper:
         key_prefix = "cmd input keyevent" if self.tap_cmd.startswith("cmd input") else "input keyevent"
         return self._send_raw(f"{key_prefix} {int(keycode)} &\n")
 
+    def bring_to_front(self, package_name: str) -> bool:
+        """非阻塞异步将目标 App 已有任务栈拉回前台触发 onResume()，绝不发送 BACK 键以免误关选票页。"""
+        pkg = package_name.strip()
+        if not pkg:
+            return False
+        cmd = (
+            f"(cmd activity start-activity -a android.intent.action.MAIN "
+            f"-c android.intent.category.LAUNCHER -f 0x10200000 -p {pkg} "
+            f"|| monkey -p {pkg} -c android.intent.category.LAUNCHER 1) >/dev/null 2>&1 &\n"
+        )
+        return self._send_raw(cmd)
+
     def keepalive(self) -> bool:
         """向持久 ADB Shell 流发送空指令保活，断流时自动重连。"""
         return self._send_raw(":\n")

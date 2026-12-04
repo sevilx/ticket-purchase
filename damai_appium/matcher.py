@@ -596,6 +596,37 @@ def find_best_price_node(
     return None
 
 
+def is_attendee_picker_sheet(nodes: list[UiNode]) -> bool:
+    """
+    识别大麦“选择实名观演人”H5 预选/管理页（防止被误判为确认订单页）。
+    若页面同时出现明确的确认订单/提交订单信号，则返回 False。
+    """
+    app_nodes = [n for n in nodes if not _is_system_ui(n)]
+    if not app_nodes:
+        return False
+    all_texts = " | ".join(n.combined_text for n in app_nodes if n.combined_text)
+    all_ids = {n.resource_id for n in app_nodes if n.resource_id}
+
+    has_order_submit = (
+        "cn.damai:id/submit_order" in all_ids
+        or "cn.damai:id/recycler_main" in all_ids
+        or any(
+            (n.text.strip() in ("立即提交", "提交订单") or n.content_desc.strip() in ("立即提交", "提交订单"))
+            for n in app_nodes
+        )
+        or "确认订单" in all_texts
+        or "订单金额" in all_texts
+    )
+    if has_order_submit:
+        return False
+
+    return (
+        "选择实名观演人" in all_texts
+        or "查看支持证件类型" in all_texts
+        or ("新增观演人" in all_texts and "确定" in all_texts)
+    )
+
+
 def detect_page_state(nodes: list[UiNode]) -> PageState:
     """
     根据界面节点文本与资源 ID 判断当前处于大麦 App 的哪一阶段页面。
@@ -712,9 +743,12 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
     ):
         return PageState.HOME_OR_MINE_PAGE
 
-    # 7. 确认订单页面（选观演人与提交订单；去掉宽泛的“观演人”防止误伤“观演人/地址”）
+    # 7. 确认订单页面（选观演人与提交订单；去掉宽泛的“观演人”防止误伤“观演人/地址”，并排除“选择实名观演人”H5 弹窗）
     order_markers = ("确认订单", "提交订单", "立即提交", "实名观演人", "观演人信息", "配送方式", "电子票", "订单金额")
-    if any(marker in all_texts for marker in order_markers) or "cn.damai:id/recycler_main" in all_ids:
+    if (
+        not is_attendee_picker_sheet(app_nodes)
+        and (any(marker in all_texts for marker in order_markers) or "cn.damai:id/recycler_main" in all_ids)
+    ):
         return PageState.ORDER_CONFIRM_PAGE
 
     # 5. 选场次与选票档页面
