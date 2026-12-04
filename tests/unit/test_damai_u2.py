@@ -4407,8 +4407,14 @@ def test_recents_return_uses_short_timeout_and_caches_frame_for_detail_fallback(
 def test_preset_users_rescues_only_unchecked_attendees_after_two_toast_retries():
     """验证开启 --preset-users 后连撞两次提交退避仍停确认页时，仅补选漏勾观演人且绝不反选已勾人员。"""
 
-    def make_confirm_xml(fourth_checked: bool) -> str:
+    def make_confirm_xml(fourth_visible: bool, fourth_checked: bool) -> str:
         c4 = "true" if fourth_checked else "false"
+        n4 = (
+            f'<node index="7" text="Attendee4" clickable="true" enabled="true" bounds="[80,760][360,840]" />'
+            f'<node index="8" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="{c4}" enabled="true" bounds="[980,760][1060,840]" />'
+            if fourth_visible
+            else ""
+        )
         return f"""<hierarchy rotation="0">
           <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
             <node index="0" text="确认订单" clickable="false" enabled="true" bounds="[40,100][300,180]" />
@@ -4418,14 +4424,15 @@ def test_preset_users_rescues_only_unchecked_attendees_after_two_toast_retries()
             <node index="4" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,520][1060,600]" />
             <node index="5" text="Attendee3" clickable="true" enabled="true" bounds="[80,640][360,720]" />
             <node index="6" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="true" enabled="true" bounds="[980,640][1060,720]" />
-            <node index="7" text="Attendee4" clickable="true" enabled="true" bounds="[80,760][360,840]" />
-            <node index="8" resource-id="cn.damai:id/checkbox" class="android.widget.CheckBox" clickable="true" checked="{c4}" enabled="true" bounds="[980,760][1060,840]" />
+            {n4}
             <node index="9" text="立即提交" resource-id="cn.damai:id/submit_order" clickable="true" enabled="true" bounds="[700,2400][1150,2550]" />
           </node>
         </hierarchy>"""
 
-    unchecked_xml = make_confirm_xml(False)
-    checked_xml = make_confirm_xml(True)
+    # 首帧可见区只有前 3 人（Attendee4 在折叠列表下方，需深度上滑才能露出），确保完整演练 Toast*2 后的上滑救援
+    offscreen_xml = make_confirm_xml(fourth_visible=False, fourth_checked=False)
+    unchecked_xml = make_confirm_xml(fourth_visible=True, fourth_checked=False)
+    checked_xml = make_confirm_xml(fourth_visible=True, fourth_checked=True)
 
     clock_t = {"v": 200.0}
 
@@ -4434,16 +4441,17 @@ def test_preset_users_rescues_only_unchecked_attendees_after_two_toast_retries()
 
     drv = FakeU2Driver(
         [
-            unchecked_xml,  # 1: ensure_damai_foreground
-            unchecked_xml,  # 2: _step_select_date_and_price 检测页态跳过
-            unchecked_xml,  # 3: _step_select_users_and_commit 进入确认页 -> 第0次点击提交
-            unchecked_xml,  # 4: (+0.25s) 退避未到
-            unchecked_xml,  # 5: (+0.50s) 第1次退避补击 -> retries=1
-            unchecked_xml,  # 6: (+0.75s) 退避未到
-            unchecked_xml,  # 7: (+1.00s) 第2次退避补击 -> retries=2
-            unchecked_xml,  # 8: (+1.25s) 发现 retries>=2 且仍在确认页 -> 触发补选救援，勾选 Attendee4
-            checked_xml,    # 9: 补选后立即重抓页面 -> 点击立即提交
-            PAYMENT_XML,    # 10: 进入收银台
+            offscreen_xml,  # 1: ensure_damai_foreground
+            offscreen_xml,  # 2: _step_select_date_and_price 检测页态跳过
+            offscreen_xml,  # 3: _step_select_users_and_commit 进入确认页 -> 第0次点击提交
+            offscreen_xml,  # 4: (+0.25s) 退避未到
+            offscreen_xml,  # 5: (+0.50s) 第1次退避补击 -> retries=1
+            offscreen_xml,  # 6: (+0.75s) 退避未到
+            offscreen_xml,  # 7: (+1.00s) 第2次退避补击 -> retries=2
+            offscreen_xml,  # 8: (+1.25s) 发现 retries>=2 且仍在确认页 -> 触发深度上滑补选
+            unchecked_xml,  # 9: swipe_ext("up") 后抓到未勾选 Attendee4 -> 勾选 (1020, 800)
+            checked_xml,    # 10: 补选后立即重抓页面 -> 点击立即提交
+            PAYMENT_XML,    # 11: 进入收银台
         ]
     )
     bot = DamaiU2Bot(
@@ -4745,8 +4753,10 @@ def test_standby_return_uses_bring_to_front_never_sends_back_key():
     tapper._conn = DummyConn()
     assert tapper.bring_to_front("cn.damai") is True
     cmd_str = sent_cmds[-1].decode("ascii")
-    assert "cmd activity start-activity" in cmd_str
-    assert "-p cn.damai" in cmd_str
+    primary_cmd = cmd_str.split("||")[0]
+    assert "cmd activity start-activity" in primary_cmd
+    assert "-p" not in primary_cmd
+    assert "--activity-no-animation cn.damai" in primary_cmd
     assert "keyevent 4" not in cmd_str
 
     class FrontOnlyDriver(FakeU2Driver):
@@ -4818,7 +4828,8 @@ def test_preset_users_first_frame_patches_visible_unchecked_and_congestion_fallb
           </node>
         </hierarchy>"""
 
-    # 1) 首帧可见漏勾 Attendee4 -> 必须在盲打提交 (925, 2475) 之前先勾选 (1020, 800)，且绝不点击 Attendee1~3
+    # 1) 首帧可见漏勾 Attendee4：
+    # 1a. 无 fast_tapper 降级时也严格按先勾选 (1020, 800) 再提交 (925, 2475) 顺序执行，且绝不点击 Attendee1~3
     frame0_unchecked = make_confirm_4_xml(fourth_visible=True, fourth_checked=False)
     drv_frame0 = FakeU2Driver([frame0_unchecked, frame0_unchecked, frame0_unchecked, PAYMENT_XML])
     bot_frame0 = DamaiU2Bot(
@@ -4842,7 +4853,45 @@ def test_preset_users_first_frame_patches_visible_unchecked_and_congestion_fallb
     assert drv_frame0.clicks.index((1020, 800)) < drv_frame0.clicks.index((925, 2475))
     assert all(y not in (440, 560, 680) for _, y in drv_frame0.clicks)
 
-    # 2) 首帧屏外漏勾 Attendee4，连撞 4 次“继续尝试”拥堵弹窗 -> 触发深度上滑补选并立即重击提交
+    # 1b. 有 fast_tapper 时将首帧补勾与盲打提交打包入同一次 tap_sequence，杜绝并发 tap 乱序互吞
+    seq_sent: list[list[tuple[int, int]]] = []
+
+    class SeqTapper:
+        tap_cmd = "cmd input tap"
+
+        def tap(self, _x, _y):
+            return False
+
+        def tap_sequence(self, pts, gap_sec=0.0):
+            seq_sent.append(list(pts))
+            return True
+
+        def keepalive(self):
+            return True
+
+        def close(self):
+            pass
+
+    drv_seq = FakeU2Driver([frame0_unchecked, frame0_unchecked, frame0_unchecked, PAYMENT_XML])
+    drv_seq._damai_fast_tapper = SeqTapper()
+    bot_seq = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            users=["Attendee1", "Attendee2", "Attendee3", "Attendee4"],
+            preset_users=True,
+            blind_turbo=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=drv_seq,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    assert bot_seq.run().status == RunStatus.REACHED_PAYMENT
+    assert [(1020, 800), (925, 2475)] in seq_sent
+
+    # 2) 首帧屏外漏勾 Attendee4，连撞 4 次“继续尝试”拥堵弹窗且全程无空闲确认帧 -> 第4次消除后当场触发深度上滑补选并提交
     offscreen_xml = make_confirm_4_xml(fourth_visible=False, fourth_checked=False)
     after_swipe_xml = make_confirm_4_xml(fourth_visible=True, fourth_checked=False)
     after_check_xml = make_confirm_4_xml(fourth_visible=True, fourth_checked=True)
@@ -4870,8 +4919,7 @@ def test_preset_users_first_frame_patches_visible_unchecked_and_congestion_fallb
             congestion_retry_xml,  # 第3次拥堵 -> hits=3
             offscreen_xml,         # 重击提交
             congestion_retry_xml,  # 第4次拥堵 -> hits=4
-            offscreen_xml,         # 拥堵消除后重击提交
-            offscreen_xml,         # 回到确认页看到 congestion_hits >= 4 -> 触发深度上滑补选
+            offscreen_xml,         # 第4次消除后回到确认页 -> 立即触发深度上滑补选
             after_swipe_xml,       # swipe_ext("up") 后抓到 Attendee4 -> 点击 (1020, 800)
             after_check_xml,       # 补选后立即抓树重击提交
             PAYMENT_XML,           # 到达收银台
@@ -4899,6 +4947,75 @@ def test_preset_users_first_frame_patches_visible_unchecked_and_congestion_fallb
     assert res_c.metrics.get("preset_users_rescued") is True
     assert "up" in drv_cong.swipes
     assert (1020, 800) in drv_cong.clicks
+
+
+def test_order_wait_loop_guards_attendee_picker_and_watch_fast_retries_early_failures():
+    """验证确认页等待循环兜底不误放 H5 观演人页，且开抢前10秒 FAILED 快速 0.2s 重试而 SOLD_OUT 保持温和间隔。"""
+    h5_with_user_xml = """<hierarchy rotation="0">
+      <node index="0" package="cn.damai" bounds="[0,0][1216,2640]">
+        <node index="0" resource-id="cn.damai:id/titlebar_left_btn" clickable="true" enabled="true" bounds="[56,135][168,301]" />
+        <node index="1" text="选择实名观演人" clickable="false" enabled="true" bounds="[35,1088][448,1162]" />
+        <node index="2" text="Attendee1" clickable="false" enabled="true" bounds="[35,1536][196,1599]" />
+        <node index="3" text="新增观演人" clickable="true" enabled="true" bounds="[45,2352][591,2502]" />
+        <node index="4" text="确定" clickable="true" enabled="true" bounds="[626,2352][1169,2502]" />
+      </node>
+    </hierarchy>"""
+
+    # 1) 即便绕过 _dismiss_congestion_or_notice 直接进入等待循环，H5 观演人页含 Attendee1 也绝不触发误判 break 跳进确认页
+    t_h5 = {"v": 10.0}
+    drv_h5 = FakeU2Driver([h5_with_user_xml])
+    bot_h5 = DamaiU2Bot(
+        TicketConfig(price="看台680元", users=["Attendee1"], step_timeout=0.3, sound_alert=False, calibration_path=""),
+        driver=drv_h5,
+        sleep_fn=lambda s: t_h5.__setitem__("v", t_h5["v"] + max(s, 0.2)),
+        time_fn=lambda: t_h5["v"],
+        mono_fn=lambda: t_h5["v"],
+        debug_dump_path=None,
+    )
+    bot_h5._dismiss_congestion_or_notice = lambda *_a, **_kw: False  # type: ignore[method-assign]
+    res_h5 = bot_h5._step_select_users_and_commit([], {})
+    assert res_h5.status == RunStatus.FAILED
+    assert "确认订单" in res_h5.message
+
+    # 2) watch_and_buy 在开抢头10秒遇 FAILED 压缩重试间隔为 0.2s，遇 SOLD_OUT 仍按 watch_interval_sec*[0.75, 1.25] 休眠
+    from damai_appium.bot import RunResult
+
+    sleeps: list[float] = []
+    t_w = {"v": 100.0}
+    outcomes = iter(
+        [
+            RunResult(status=RunStatus.FAILED, message="页面异常"),
+            RunResult(status=RunStatus.SOLD_OUT, message="暂售罄"),
+            RunResult(status=RunStatus.REACHED_PAYMENT, message="成功"),
+        ]
+    )
+
+    def watch_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        t_w["v"] += sec
+
+    bot_w = DamaiU2Bot(
+        TicketConfig(
+            price="看台680元",
+            watch_mode=True,
+            watch_interval_sec=2.0,
+            watch_max_minutes=10.0,
+            sound_alert=False,
+            calibration_path="",
+        ),
+        driver=FakeU2Driver([DETAIL_PAGE_XML]),
+        sleep_fn=watch_sleep,
+        time_fn=lambda: t_w["v"],
+        mono_fn=lambda: t_w["v"],
+        debug_dump_path=None,
+    )
+    bot_w.run_once = lambda: next(outcomes)  # type: ignore[method-assign]
+    bot_w._refresh_for_restock = lambda: None  # type: ignore[method-assign]
+    res_w = bot_w.watch_and_buy()
+    assert res_w.status == RunStatus.REACHED_PAYMENT
+    assert sleeps[0] == 0.2
+    assert 1.5 <= sleeps[1] <= 2.5
+
 
 
 

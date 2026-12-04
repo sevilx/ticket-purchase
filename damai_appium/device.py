@@ -203,7 +203,7 @@ class AdbFastTapper:
             return False
         cmd = (
             f"(cmd activity start-activity -a android.intent.action.MAIN "
-            f"-c android.intent.category.LAUNCHER -f 0x10200000 -p {pkg} "
+            f"-c android.intent.category.LAUNCHER -f 0x10200000 --activity-no-animation {pkg} "
             f"|| monkey -p {pkg} -c android.intent.category.LAUNCHER 1) >/dev/null 2>&1 &\n"
         )
         return self._send_raw(cmd)

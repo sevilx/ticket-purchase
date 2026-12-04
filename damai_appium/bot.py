@@ -2509,6 +2509,47 @@ class DamaiU2Bot:
                 self._record_step(steps, f"{label_prefix}勾选观演人：{user_name}")
         return nodes, selected_count, None
 
+    def _try_rescue_preset_users_and_resubmit(
+        self,
+        drv: Any,
+        nodes: list[UiNode],
+        steps: list[str],
+        metrics: dict[str, Any],
+    ) -> bool:
+        """在开启 preset_users 遇退避或拥堵卡确认页时，自动上滑补选漏勾观演人并重击提交。"""
+        _, rescued_count, _ = self._select_missing_users(
+            drv,
+            nodes,
+            steps,
+            metrics,
+            fail_on_missing=False,
+            label_prefix="[预设观演人补救] 自动",
+            rescue_mode=True,
+        )
+        if rescued_count <= 0:
+            return False
+        metrics["preset_users_rescued"] = True
+        metrics["preset_users_rescued_count"] = (
+            int(metrics.get("preset_users_rescued_count", 0)) + rescued_count
+        )
+        latest_nodes = self._dump_nodes()
+        retry_submit = self._find_submit_button(latest_nodes)
+        if retry_submit is not None:
+            self._click_node(retry_submit)
+            self._record_step(
+                steps,
+                f"[预设观演人补救] 已补选 {rescued_count} 人并立即重击提交：{retry_submit.combined_text}",
+            )
+            return True
+        if self.config.blind_turbo and self._cal_profile and self._cal_profile.submit_xy:
+            self._tap_calibrated_xy(self._cal_profile.submit_xy)
+            self._record_step(
+                steps,
+                f"[预设观演人补救] 已补选 {rescued_count} 人并盲打重击提交：{self._cal_profile.submit_xy}",
+            )
+            return True
+        return False
+
     def _step_select_users_and_commit(
         self,
         steps: list[str],
@@ -2550,16 +2591,25 @@ class DamaiU2Bot:
             if self._dismiss_congestion_or_notice(nodes, steps, metrics):
                 continue
             if state == PageState.ORDER_CONFIRM_PAGE:
-                if self.config.preset_users and self.config.users:
-                    missing_visible = self._find_visible_unchecked_users(nodes)
-                    if missing_visible:
-                        for u_name, u_target in missing_visible:
+                missing_visible = (
+                    self._find_visible_unchecked_users(nodes)
+                    if self.config.preset_users and self.config.users
+                    else []
+                )
+                user_pts: list[tuple[int, int]] = []
+                if missing_visible:
+                    for u_name, u_target in missing_visible:
+                        if u_target.center is not None:
+                            user_pts.append(u_target.center)
+                        else:
                             self._click_node(u_target)
-                            self._record_step(steps, f"[预设观演人首帧补漏] 自动勾选观演人：{u_name}")
-                        metrics["preset_users_rescued"] = True
-                        metrics["preset_users_rescued_count"] = (
-                            int(metrics.get("preset_users_rescued_count", 0)) + len(missing_visible)
-                        )
+                        self._record_step(steps, f"[预设观演人首帧补漏] 自动勾选观演人：{u_name}")
+                    metrics["preset_users_rescued"] = True
+                    metrics["preset_users_rescued_count"] = (
+                        int(metrics.get("preset_users_rescued_count", 0)) + len(missing_visible)
+                    )
+
+                cal_submit_xy: tuple[int, int] | None = None
                 if (
                     self.config.blind_turbo
                     and self.config.preset_users
@@ -2572,17 +2622,28 @@ class DamaiU2Bot:
                         if quick_submit is not None and quick_submit.center is not None
                         else (self._cal_profile.submit_xy if self._cal_profile else None)
                     )
-                    if cal_submit_xy is not None:
+
+                if cal_submit_xy is not None:
+                    if user_pts:
+                        # 首帧补勾与盲打提交打包入同一顺序子 shell，杜绝并发异步点击乱序或互相吞点
+                        self._tap_combo_xy([*user_pts, cal_submit_xy])
+                    else:
                         self._tap_calibrated_xy(cal_submit_xy)
-                        self._recorded_cal["submit_xy"] = cal_submit_xy
-                        self._record_step(steps, f"[盲打首帧抢跑] 确认订单页瞬击提交：{cal_submit_xy}")
-                        metrics["order_fast_commit"] = True
-                        # 跳过后续重复提交直接进入拥堵突围循环
-                        nodes = []
+                    self._recorded_cal["submit_xy"] = cal_submit_xy
+                    self._record_step(steps, f"[盲打首帧抢跑] 确认订单页瞬击提交：{cal_submit_xy}")
+                    metrics["order_fast_commit"] = True
+                    # 跳过后续重复提交直接进入拥堵突围循环
+                    nodes = []
+                elif user_pts:
+                    self._tap_combo_xy(user_pts)
                 break
 
-            if state not in (PageState.SKU_SELECT_PAGE, PageState.HOME_OR_MINE_PAGE) and any(
-                self._find_first_node(nodes, texts=(u,), text_contains=(u,)) is not None for u in self.config.users
+            if (
+                state not in (PageState.SKU_SELECT_PAGE, PageState.HOME_OR_MINE_PAGE)
+                and not is_attendee_picker_sheet(nodes)
+                and any(
+                    self._find_first_node(nodes, texts=(u,), text_contains=(u,)) is not None for u in self.config.users
+                )
             ):
                 break
 
@@ -2730,6 +2791,18 @@ class DamaiU2Bot:
                         metrics=metrics,
                     )
                 if after_state == PageState.ORDER_CONFIRM_PAGE:
+                    # 连续拥堵弹窗达到 4 次且消除后回到确认页时，立刻先触发深度补选再重击提交
+                    if (
+                        self.config.preset_users
+                        and not rescued_preset_users
+                        and int(metrics.get("congestion_hits", 0)) >= 4
+                        and self.config.users
+                    ):
+                        rescued_preset_users = True
+                        if self._try_rescue_preset_users_and_resubmit(drv, after_nodes, steps, metrics):
+                            last_submit_mono = self._mono()
+                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                            continue
                     retry_submit = self._find_submit_button(after_nodes)
                     if retry_submit is not None:
                         self._click_node(retry_submit)
@@ -2770,38 +2843,10 @@ class DamaiU2Bot:
                     and self.config.users
                 ):
                     rescued_preset_users = True
-                    nodes, rescued_count, _ = self._select_missing_users(
-                        drv,
-                        nodes,
-                        steps,
-                        metrics,
-                        fail_on_missing=False,
-                        label_prefix="[预设观演人补救] 自动",
-                        rescue_mode=True,
-                    )
-                    if rescued_count > 0:
-                        metrics["preset_users_rescued"] = True
-                        metrics["preset_users_rescued_count"] = rescued_count
-                        latest_nodes = self._dump_nodes()
-                        retry_submit = self._find_submit_button(latest_nodes)
-                        if retry_submit is not None:
-                            self._click_node(retry_submit)
-                            last_submit_mono = self._mono()
-                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
-                            self._record_step(
-                                steps,
-                                f"[预设观演人补救] 已补选 {rescued_count} 人并立即重击提交：{retry_submit.combined_text}",
-                            )
-                            continue
-                        if self.config.blind_turbo and self._cal_profile and self._cal_profile.submit_xy:
-                            self._tap_calibrated_xy(self._cal_profile.submit_xy)
-                            last_submit_mono = self._mono()
-                            next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
-                            self._record_step(
-                                steps,
-                                f"[预设观演人补救] 已补选 {rescued_count} 人并盲打重击提交：{self._cal_profile.submit_xy}",
-                            )
-                            continue
+                    if self._try_rescue_preset_users_and_resubmit(drv, nodes, steps, metrics):
+                        last_submit_mono = self._mono()
+                        next_retry_wait_sec = 0.35 + self._rng.uniform(0.0, 0.15)
+                        continue
 
                 now_mono = self._mono()
                 if (now_mono - last_submit_mono) >= next_retry_wait_sec:
@@ -2967,7 +3012,11 @@ class DamaiU2Bot:
                     )
 
                 self._refresh_for_restock()
-                delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
+                # 开抢后黄金 10 秒窗口内若仅因页面异常/流程中断失败（非售罄），压缩重试等待至 0.2s
+                if elapsed_watch < 10.0 and res.status == RunStatus.FAILED:
+                    delay = 0.2
+                else:
+                    delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
                 print(
                     f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
                     f"暂未放票，{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
