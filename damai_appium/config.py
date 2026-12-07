@@ -156,7 +156,7 @@ class TicketConfig:
     humanize_tap: bool = True
     min_tap_interval_ms: int = 50
     blind_tap_interval_ms: int = 35
-    sku_standby: bool = True
+    sku_standby: bool = False
     sku_standby_fallback_ms: int = 600
     calibration_path: str | None = None
     sound_alert: bool = True
@@ -279,7 +279,7 @@ class TicketConfig:
             humanize_tap=bool(raw.get("humanize_tap", True)),
             min_tap_interval_ms=int(raw.get("min_tap_interval_ms", 50)),
             blind_tap_interval_ms=int(raw.get("blind_tap_interval_ms", 35)),
-            sku_standby=bool(raw.get("sku_standby", True)),
+            sku_standby=bool(raw.get("sku_standby", False)),
             sku_standby_fallback_ms=int(raw.get("sku_standby_fallback_ms", 600)),
             calibration_path=_opt_str(raw.get("calibration_path")),
             sound_alert=bool(raw.get("sound_alert", True)),

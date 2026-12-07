@@ -432,6 +432,12 @@ def find_best_date_node(nodes: list[UiNode], target_date: str) -> UiNode | None:
     best_score = -1
     best_node: UiNode | None = None
     has_perform_container = any(n.resource_id == DEFAULT_PERFORM_CONTAINER_ID for n in nodes)
+    # 选票页过渡态尚未渲染出场次容器时禁止回退全树搜节点，防止将无关索引（如 index=8）误判为场次
+    if not has_perform_container and any(
+        n.resource_id in ("cn.damai:id/layout_sku", "cn.damai:id/preform_scrollview", "cn.damai:id/tv_perform_name")
+        for n in nodes
+    ):
+        return None
 
     for node in nodes:
         if _is_system_ui(node):

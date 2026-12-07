@@ -852,6 +852,15 @@ class DamaiU2Bot:
         price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
 
         if not price_items:
+            # 当所有可见场次全部标注无票/售罄，或场次区未占满屏幕上半部 65% 时，大麦不渲染票档区，禁止盲滑
+            if perform_items and all(n.is_unavailable for n in perform_items):
+                return False
+            perf_container = next(
+                (n for n in nodes if n.resource_id == DEFAULT_PERFORM_CONTAINER_ID and n.bounds is not None),
+                None,
+            )
+            if perf_container is not None and perf_container.bounds is not None and perf_container.bounds[3] <= int(vh * 0.65):
+                return False
             return len(perform_items) >= 3
 
         if target_price_index is not None:
@@ -1450,7 +1459,7 @@ class DamaiU2Bot:
                 ev = watcher.wait_for(
                     ("NcovSkuActivity", "DmOrderActivity"),
                     kinds=("displayed", "resumed"),
-                    timeout=0.35,
+                    timeout=0.12,
                     since=watch_since,
                 )
                 if ev is not None:
@@ -1460,13 +1469,20 @@ class DamaiU2Bot:
                         self._cached_initial_xml = self._last_xml
                         metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
                         return None
-            for _ in range(5):
+            retried_hot_tap = False
+            for idx in range(5):
                 self._sleep(0.05)
                 quick_nodes = self._dump_nodes()
-                if detect_page_state(quick_nodes) in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
+                quick_state = detect_page_state(quick_nodes)
+                if quick_state in (PageState.SKU_SELECT_PAGE, PageState.ORDER_CONFIRM_PAGE):
                     self._cached_initial_xml = self._last_xml
                     metrics["hot_click_ms"] = round((self._mono() - t_start) * 1000.0, 1)
                     return None
+                if idx == 0 and not retried_hot_tap and quick_state == PageState.DETAIL_PAGE:
+                    retried_hot_tap = True
+                    self._tap_calibrated_xy(hot_xy)
+                    self._record_step(steps, f"零点首击后仍在详情页，立即原地补击预锁定热区：{hot_xy}")
+                    metrics["hot_buy_retry"] = True
 
         wait_span = min(self.config.step_timeout, 2.0) if self.config.watch_mode else max(self.config.step_timeout * 5, 10.0)
         deadline = self._time() + wait_span
@@ -1897,7 +1913,8 @@ class DamaiU2Bot:
                 )
                 if already_ready:
                     if cur_d_node is not None:
-                        self._recorded_cal["date_index"] = cur_d_node.index
+                        if cur_d_node.parent_resource_id == DEFAULT_PERFORM_CONTAINER_ID:
+                            self._recorded_cal["date_index"] = cur_d_node.index
                         if cur_d_node.center is not None:
                             self._recorded_cal["date_xy"] = cur_d_node.center
                 else:
@@ -1911,7 +1928,7 @@ class DamaiU2Bot:
                         self._tap_calibrated_xy(d_xy)
                         reusable_screenshot = None
                         self._recorded_cal["date_xy"] = d_xy
-                        if cur_d_node is not None:
+                        if cur_d_node is not None and cur_d_node.parent_resource_id == DEFAULT_PERFORM_CONTAINER_ID:
                             self._recorded_cal["date_index"] = cur_d_node.index
                         nodes = self._wait_price_container_ready(nodes)
                         switched_date = True
@@ -2011,7 +2028,8 @@ class DamaiU2Bot:
                 else:
                     self._sleep(0.5)
                     nodes = self._dump_nodes()
-            self._recorded_cal["date_index"] = date_node.index
+            if date_node.parent_resource_id == DEFAULT_PERFORM_CONTAINER_ID:
+                self._recorded_cal["date_index"] = date_node.index
             if date_node.center is not None:
                 self._recorded_cal["date_xy"] = date_node.center
             self._record_step(steps, f"选择场次：{fallback_reason or date_node.combined_text or self.config.date}")

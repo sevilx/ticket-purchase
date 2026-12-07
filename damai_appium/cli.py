@@ -220,12 +220,12 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sku-standby",
         action="store_true",
-        help="选票页零点守点刷新模式（默认已开启）：停在选票页等待倒计时，到点原地触发刷新秒选确认；超时自动退回详情页兜底",
+        help="可选：开启选票页零点守点刷新模式（默认关闭，推荐停在详情页零点瞬击）：停在选票页等待倒计时，到点原地触发刷新秒选确认；超时自动退回详情页兜底",
     )
     parser.add_argument(
         "--no-sku-standby",
         action="store_true",
-        help="关闭选票页守点刷新模式，改回传统从详情页点击购买进入选票页",
+        help="显式关闭选票页守点刷新模式（默认已关闭），停在详情页点击购买进入选票页",
     )
     parser.add_argument(
         "--standby-fallback-ms",

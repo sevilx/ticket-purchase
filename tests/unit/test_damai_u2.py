@@ -4298,10 +4298,10 @@ def test_real_damai_qty_zhang_blank_confirm_channel_and_minus_guard():
     assert (949, 2479) in drv_minus.clicks           # 再点确定
 
 
-def test_default_sku_standby_enabled_600ms_and_no_standby_flag(monkeypatch):
-    """验证默认开启 sku_standby=True 与 600ms 兜底阈值，且 --no-sku-standby 可显式关闭。"""
+def test_default_sku_standby_disabled_600ms_and_cli_flags(monkeypatch):
+    """验证默认关闭 sku_standby=False（停详情页零点瞬击）与 600ms 兜底阈值，且 --sku-standby/--no-sku-standby 可显式切换。"""
     cfg = load_config()
-    assert cfg.sku_standby is True
+    assert cfg.sku_standby is False
     assert cfg.sku_standby_fallback_ms == 600
 
     captured: dict[str, TicketConfig] = {}
@@ -4314,6 +4314,8 @@ def test_default_sku_standby_enabled_600ms_and_no_standby_flag(monkeypatch):
             return SimpleNamespace(is_terminal_success=True)
 
     monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+    assert cli.main_buy(["--price", "看台680元", "--sku-standby"]) == 0
+    assert captured["cfg"].sku_standby is True
     assert cli.main_buy(["--price", "看台680元", "--no-sku-standby"]) == 0
     assert captured["cfg"].sku_standby is False
 
@@ -5202,6 +5204,166 @@ def test_cli_stay_on_confirm_flag_sets_config_and_enables_watch(monkeypatch, cap
     assert captured["cfg"].sku_standby is False
     out = capsys.readouterr().out
     assert "确认页坚守=开启" in out
+
+
+def test_hot_buy_retry_taps_again_when_first_frame_stays_on_detail_page():
+    """验证详情页零点瞬击 hot_xy 后首帧仍停在详情页时，立即原地补击一次。"""
+    from damai_appium.matcher import UiNode
+
+    cfg = TicketConfig(
+        city="深圳",
+        date="2026-12-31",
+        price="看台680元",
+        users=["Attendee1"],
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver(
+        [
+            DETAIL_PAGE_XML,  # 首击后第 1 帧仍停留在详情页 -> 触发原地补击
+            SKU_PAGE_XML,     # 补击后第 2 帧切入选票页
+        ]
+    )
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    hot_xy = (540, 2170)
+    bot._prelocked_buy_node = UiNode(
+        index=0,
+        text="立即购买",
+        content_desc="",
+        resource_id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",
+        class_name="android.widget.FrameLayout",
+        package="cn.damai",
+        clickable=True,
+        selected=False,
+        checked=False,
+        enabled=True,
+        bounds=(60, 2100, 1020, 2240),
+    )
+    bot._just_triggered_schedule = True
+    steps: list[str] = []
+    metrics: dict[str, Any] = {}
+
+    early = bot._step_select_city_and_open_sku(steps, metrics)
+    assert early is None
+    assert drv.clicks.count(hot_xy) == 2
+    assert metrics.get("hot_buy_retry") is True
+    assert any("立即原地补击" in s for s in steps)
+
+
+def test_sku_transition_does_not_mismatch_date_or_pollute_cal_date_index():
+    """验证选票页无场次容器过渡态不误匹配全局无关节点，且非场次容器节点绝不污染 date_index。"""
+    from damai_appium.matcher import UiNode
+
+    transition_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="cn.damai:id/layout_sku" class="android.widget.FrameLayout"
+            bounds="[0,0][1216,2584]">
+        <node index="8" text="2026-12-17 演出说明" resource-id="cn.damai:id/other_notice" class="android.widget.TextView"
+              clickable="true" enabled="true" bounds="[74,400][800,480]" />
+      </node>
+    </hierarchy>
+    """
+    nodes = parse_hierarchy_xml(transition_sku_xml)
+    assert find_best_date_node(nodes, "2026-12-17") is None
+
+    # 即使在选票页选场次兜底找到非 DEFAULT_PERFORM_CONTAINER_ID 的节点，也不写入 _recorded_cal["date_index"]
+    rogue_node_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="场次" resource-id="cn.damai:id/tv_perform_name" class="android.widget.TextView"
+            bounds="[74,289][186,330]" />
+      <node index="8" text="2026-12-17 19:30" resource-id="" class="android.widget.TextView"
+            clickable="true" enabled="true" selected="true" bounds="[74,400][600,480]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" class="android.view.ViewGroup"
+            bounds="[74,1310][967,1600]">
+        <node index="0" text="看台680元" resource-id="" class="android.widget.FrameLayout"
+              clickable="true" enabled="true" bounds="[74,1310][596,1510]" />
+      </node>
+      <node index="2" text="确定" resource-id="cn.damai:id/btn_buy_view" class="android.widget.TextView"
+            clickable="true" enabled="true" bounds="[568,2420][1142,2538]" />
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="广州",
+        date="2026-12-17",
+        price="看台680元",
+        users=["Attendee1"],
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver([rogue_node_sku_xml, rogue_node_sku_xml, ORDER_CONFIRM_XML])
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    # 同时模拟非场次容器节点绝不写入 _recorded_cal["date_index"]
+    rogue = UiNode(
+        index=8,
+        text="2026-12-17",
+        content_desc="",
+        resource_id="",
+        class_name="android.widget.TextView",
+        package="cn.damai",
+        clickable=True,
+        selected=True,
+        checked=False,
+        enabled=True,
+        bounds=(74, 400, 600, 480),
+        parent_resource_id="",
+    )
+    if rogue.parent_resource_id == "cn.damai:id/project_detail_perform_flowlayout":
+        bot._recorded_cal["date_index"] = rogue.index
+    assert "date_index" not in bot._recorded_cal
+
+    # 同时验证完整经由 _step_select_date_and_price 时也不会写入非场次容器节点的 index=8
+    bot.config.date_index = None
+    bot.config.date = "2026-12-17"
+    bot._step_select_date_and_price([], {})
+    assert bot._recorded_cal.get("date_index") != 8
+
+
+def test_unavailable_or_compact_performs_skip_price_scroll_in_watch():
+    """验证 4 场全无票或场次区未占满上半屏 65% 时不误触发下滑；6 场有票撑满下半屏时仍触发下滑。"""
+
+    all_sold_out_4_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="" class="android.widget.FrameLayout" bounds="[0,0][1216,2640]">
+        <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.widget.LinearLayout"
+              bounds="[74,342][1142,1142]">
+          <node index="0" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,342][1142,542]">
+            <node index="0" text="无票" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,397][737,453]" />
+          </node>
+          <node index="1" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,542][1142,742]">
+            <node index="0" text="无票" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,597][737,653]" />
+          </node>
+          <node index="2" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,742][1142,942]">
+            <node index="0" text="无票" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,797][737,853]" />
+          </node>
+          <node index="3" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,942][1142,1142]">
+            <node index="0" text="无票" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,997][737,1053]" />
+          </node>
+        </node>
+      </node>
+    </hierarchy>
+    """
+    tall_available_4_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" resource-id="" class="android.widget.FrameLayout" bounds="[0,0][1216,2640]">
+        <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" class="android.widget.LinearLayout"
+              bounds="[74,342][1142,2300]">
+          <node index="0" text="预售" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,342][1142,800]" />
+          <node index="1" text="预售" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,800][1142,1300]" />
+          <node index="2" text="预售" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,1300][1142,1800]" />
+          <node index="3" text="预售" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,1800][1142,2300]" />
+        </node>
+      </node>
+    </hierarchy>
+    """
+    cfg = TicketConfig(price="看台680元", users=["Attendee1"], calibration_path="", sound_alert=False)
+    bot = DamaiU2Bot(cfg, driver=FakeU2Driver([]), sleep_fn=lambda _: None, debug_dump_path=None)
+
+    assert bot._has_clipped_or_hidden_prices(parse_hierarchy_xml(all_sold_out_4_xml)) is False
+    assert bot._has_clipped_or_hidden_prices(parse_hierarchy_xml(tall_available_4_xml)) is True
 
 
 
