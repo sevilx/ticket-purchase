@@ -193,7 +193,19 @@ class ActivityWatcher:
         if self._running:
             return True
         if self._proc is not None:
-            return self._running
+            # 旧子进程已意外退出但句柄残留时先终止并清理句柄，确保允许断流重连
+            stale_proc = self._proc
+            self._proc = None
+            try:
+                stale_proc.terminate()
+            except Exception:
+                pass
+            stale_stdout = getattr(stale_proc, "stdout", None)
+            if stale_stdout is not None:
+                try:
+                    stale_stdout.close()
+                except Exception:
+                    pass
         try:
             proc = self._popen_factory()
         except Exception as exc:

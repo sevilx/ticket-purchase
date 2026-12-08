@@ -151,6 +151,16 @@ class ServerClock:
 
         raise RuntimeError("所有大麦服务器时间校时源均不可达：" + " | ".join(errors))
 
+    def keepalive(self, timeout: float = 1.0) -> bool:
+        """轻量保活 HTTP/TLS 连接，绝不覆写已建立的 Min-RTT 精密时钟锚点。"""
+        source_name = self.last_sync.source if self.last_sync is not None else None
+        target_url = next((url for name, url, _ in TIME_SOURCES if name == source_name), TIME_SOURCES[0][1])
+        try:
+            resp = self._session.get(target_url, timeout=timeout)
+            return getattr(resp, "status_code", 200) < 400
+        except Exception:
+            return False
+
     def now_ms(self) -> float:
         """
         返回校时后的当前大麦服务器毫秒时间戳。

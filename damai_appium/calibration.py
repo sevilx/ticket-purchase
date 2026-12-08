@@ -34,6 +34,7 @@ from damai_appium.matcher import (
     get_container_clickable_items,
     get_show_title,
     get_viewport_size,
+    is_sku_in_reserve_mode,
     parse_hierarchy_xml,
 )
 from damai_appium.vision import capture_screenshot, enrich_container_nodes_with_ocr, ocr_recognize_nodes
@@ -464,14 +465,17 @@ def run_calibrate(
             profile.plus_xy = plus_btn.center
             print(f"  ✓ 已记录数量加号坐标 plus_xy={plus_btn.center}")
 
-        confirm_btn = _pick_first(
-            nodes,
-            resource_ids=("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy"),
-            texts=("确定", "立即购买", "去结算"),
-        )
-        if confirm_btn and confirm_btn.center:
-            profile.confirm_xy = confirm_btn.center
-            print(f"  ✓ 已记录选票确认按钮坐标 confirm_xy={confirm_btn.center}")
+        if is_sku_in_reserve_mode(nodes):
+            print("  ! 当前选票页处于预约态，跳过记录 confirm_xy（防止预约居中按钮在开售后落入死区）。")
+        else:
+            confirm_btn = _pick_first(
+                nodes,
+                resource_ids=("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy"),
+                texts=("确定", "立即购买", "去结算"),
+            )
+            if confirm_btn and confirm_btn.center:
+                profile.confirm_xy = confirm_btn.center
+                print(f"  ✓ 已记录选票确认按钮坐标 confirm_xy={confirm_btn.center}")
 
     elif state == PageState.ORDER_CONFIRM_PAGE:
         if eff_users:

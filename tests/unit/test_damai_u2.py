@@ -5440,6 +5440,332 @@ def test_detail_page_purchase_bar_allows_lijigoupiao_with_yuyue_text():
     assert (774, 2473) in drv.clicks
 
 
+def test_confirm_mid_congestion_uncheck_not_locked_and_atomic_rescue():
+    """验证第4次拥堵触发深度检查后即使后续掉勾，也不会被永久锁死，而是原子补勾提交直达付款页。"""
+    congestion_xml = """<hierarchy rotation="0">
+      <node index="0" text="前方拥堵，请稍后再试" package="cn.damai" bounds="[100,900][1100,1100]" />
+      <node index="1" text="继续尝试" package="cn.damai" clickable="true" enabled="true" bounds="[350,1200][850,1320]" />
+    </hierarchy>"""
+    checked_confirm_xml = """<hierarchy rotation="0">
+      <node index="0" text="确认购买" package="cn.damai" bounds="[40,100][300,180]" />
+      <node index="1" resource-id="cn.damai:id/layout_main" package="cn.damai" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+        <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" package="cn.damai" bounds="[74,1456][240,1522]" />
+        <node index="1" resource-id="cn.damai:id/checkbox" package="cn.damai" checkable="true" checked="true" clickable="true" enabled="true" bounds="[1065,1456][1142,1533]" />
+      </node>
+      <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[687,2403][1142,2557]" />
+    </hierarchy>"""
+    unchecked_confirm_xml = checked_confirm_xml.replace('checked="true"', 'checked="false"')
+
+    clock_t = {"v": 100.0}
+
+    def fake_sleep(sec: float) -> None:
+        clock_t["v"] += sec
+
+    cfg = TicketConfig(
+        price="看台380",
+        users=["Attendee1"],
+        blind_turbo=True,
+        preset_users=True,
+        sound_alert=False,
+        humanize_tap=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver(
+        [
+            SKU_PAGE_XML,
+            SKU_PAGE_XML,
+            checked_confirm_xml,    # 进确认页首帧已勾选
+            congestion_xml,         # 拥堵 #1
+            checked_confirm_xml,
+            congestion_xml,         # 拥堵 #2
+            checked_confirm_xml,
+            congestion_xml,         # 拥堵 #3
+            checked_confirm_xml,
+            congestion_xml,         # 拥堵 #4（此前会永久锁死 rescued_preset_users）
+            checked_confirm_xml,
+            congestion_xml,         # 拥堵 #5 消除后观演人突然掉勾
+            unchecked_confirm_xml,
+            PAYMENT_XML,
+        ]
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=drv,
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("preset_users_rescued") is True
+    assert any("防掉勾原子补选" in s for s in res.steps)
+
+
+def test_missing_viewer_marker_rescues_and_resubmits_when_users_configured():
+    """验证确认页出现“请先选择观演人”提示且已配置 users 时，自动原子补勾并重提交到达付款页。"""
+    checked_confirm_xml = """<hierarchy rotation="0">
+      <node index="0" text="确认购买" package="cn.damai" bounds="[40,100][300,180]" />
+      <node index="1" resource-id="cn.damai:id/layout_main" package="cn.damai" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+        <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" package="cn.damai" bounds="[74,1456][240,1522]" />
+        <node index="1" resource-id="cn.damai:id/checkbox" package="cn.damai" checkable="true" checked="true" clickable="true" enabled="true" bounds="[1065,1456][1142,1533]" />
+      </node>
+      <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[687,2403][1142,2557]" />
+    </hierarchy>"""
+    missing_viewer_with_checkbox_xml = """<hierarchy rotation="0">
+      <node index="0" text="确认购买" package="cn.damai" bounds="[40,100][300,180]" />
+      <node index="1" text="请先选择观演人" package="cn.damai" bounds="[100,800][800,880]" />
+      <node index="2" resource-id="cn.damai:id/layout_main" package="cn.damai" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+        <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" package="cn.damai" bounds="[74,1456][240,1522]" />
+        <node index="1" resource-id="cn.damai:id/checkbox" package="cn.damai" checkable="true" checked="false" clickable="true" enabled="true" bounds="[1065,1456][1142,1533]" />
+      </node>
+      <node index="3" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[687,2403][1142,2557]" />
+    </hierarchy>"""
+    clock_t = {"v": 100.0}
+    cfg = TicketConfig(
+        price="看台380",
+        users=["Attendee1"],
+        preset_users=True,
+        sound_alert=False,
+        humanize_tap=False,
+        calibration_path="",
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=FakeU2Driver([SKU_PAGE_XML, SKU_PAGE_XML, checked_confirm_xml, missing_viewer_with_checkbox_xml, PAYMENT_XML]),
+        sleep_fn=lambda sec: clock_t.__setitem__("v", clock_t["v"] + sec),
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.REACHED_PAYMENT
+    assert res.metrics.get("preset_users_rescued") is True
+
+
+def test_activity_watcher_restart_after_eof_and_adb_path_cache_and_clock_keepalive(monkeypatch):
+    """验证 ActivityWatcher 断流后可重新 start 复活、resolve_adb_path 缓存生效及 ServerClock.keepalive 保护锚点。"""
+    import io
+    import time as pytime
+    from damai_appium.activity_watcher import ActivityWatcher
+
+    # 1. ActivityWatcher EOF 断流自愈重启
+    spawn_cnt = {"n": 0}
+
+    class FakeEofProc:
+        def __init__(self, line: str):
+            self.stdout = io.StringIO(line)
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def mk_proc():
+        spawn_cnt["n"] += 1
+        return FakeEofProc("")
+
+    watcher = ActivityWatcher("DEV1", adb_exe="adb.exe", popen_factory=mk_proc)
+    assert watcher.start() is True
+    for _ in range(40):
+        if not watcher.running:
+            break
+        pytime.sleep(0.01)
+    assert watcher.running is False
+    assert watcher.start() is True
+    assert spawn_cnt["n"] == 2
+    watcher.stop()
+
+    # 2. resolve_adb_path 缓存命中（真实默认函数未 monkeypatch 时）
+    device.clear_adb_path_cache()
+    calls = {"n": 0}
+    orig_which = device._ORIG_SHUTIL_WHICH
+    monkeypatch.setattr(device, "_ORIG_SHUTIL_WHICH", device.shutil.which)
+    monkeypatch.setattr(device.shutil, "which", device._ORIG_SHUTIL_WHICH)
+    device.clear_adb_path_cache()
+    p1 = device.resolve_adb_path()
+    p2 = device.resolve_adb_path()
+    assert p1 == p2
+    device.clear_adb_path_cache()
+    monkeypatch.setattr(device, "_ORIG_SHUTIL_WHICH", orig_which)
+    assert calls["n"] == 0
+
+    # 3. ServerClock.keepalive 不覆写已有 last_sync 锚点，且 _prewarm_before_drop 提前预热 Watcher
+    class MockResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"t": "1700000000000"}}
+
+    class MockSess:
+        def __init__(self):
+            self.hits = 0
+
+        def get(self, _url, timeout=1.0):
+            self.hits += 1
+            return MockResp()
+
+    sess = MockSess()
+    clk = ServerClock(session=sess, time_fn=lambda: 1700000000.0, mono_fn=lambda: 10.0, sleep_fn=lambda _: None)
+    sync_res = clk.sync(samples=2, warmup=0)
+    hits_before = sess.hits
+    assert clk.keepalive(timeout=1.0) is True
+    assert sess.hits == hits_before + 1
+    assert clk.last_sync is sync_res
+
+    class StubWatcher:
+        def __init__(self):
+            self.running = False
+            self.starts = 0
+
+        def start(self):
+            self.starts += 1
+            self.running = True
+            return True
+
+    sw = StubWatcher()
+    bot = DamaiU2Bot(TicketConfig(price="看台380", users=["Attendee1"]), driver=FakeU2Driver([]), activity_watcher=sw)
+    bot._prewarm_before_drop(clk)
+    assert sw.starts == 1
+    assert clk.last_sync is sync_res
+
+
+def test_watch_explicit_unavailable_date_index_short_circuits_with_zero_ocr():
+    """验证已知 date_index 已在场次列表中明确标为无票时，即使后续场次显示可预约也 0 OCR / 0 滑屏直接短路。"""
+    sku_sold0_reserve12_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="东莞·测试演唱会" resource-id="cn.damai:id/tv_title" bounds="[74,183][1142,240]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[74,342][1142,942]">
+        <node index="0" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,342][1142,542]">
+          <node index="0" text="无票" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,397][737,453]" />
+        </node>
+        <node index="1" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,542][1142,742]">
+          <node index="0" text="可预约" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,597][737,653]" />
+        </node>
+        <node index="2" text="" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,742][1142,942]">
+          <node index="0" text="可预约" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,797][737,853]" />
+        </node>
+      </node>
+      <node index="2" text="票档" resource-id="cn.damai:id/tv_price_name" bounds="[74,1000][186,1050]" />
+    </hierarchy>
+    """
+    ocr_calls = {"n": 0}
+
+    class SpyOcr:
+        def __call__(self, _arr):
+            ocr_calls["n"] += 1
+            return ([], None)
+
+    cfg = TicketConfig(
+        city="东莞",
+        date="2026-12-25",
+        date_index=0,
+        price="看台380",
+        price_index=0,
+        users=["Attendee1"],
+        blind_turbo=True,
+        max_retries=1,
+        sound_alert=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver([sku_sold0_reserve12_xml, sku_sold0_reserve12_xml])
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None, ocr_engine=SpyOcr())
+    res = bot.run()
+    assert res.status == RunStatus.SOLD_OUT
+    assert ocr_calls["n"] == 0
+    assert drv.swipes == []
+
+
+def test_calibration_skips_confirm_xy_when_sku_in_reserve_mode(tmp_path: Path, monkeypatch):
+    """验证处于“可预约”态的选票页运行离线校准时，禁止写入居中确认按钮 confirm_xy 以防开售落入死区。"""
+    from damai_appium import calibration
+
+    reserve_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="东莞·测试演唱会" resource-id="cn.damai:id/tv_title" bounds="[74,183][1142,240]" />
+      <node index="1" text="" resource-id="cn.damai:id/project_detail_perform_flowlayout" bounds="[74,342][1142,742]">
+        <node index="0" text="2026-12-25" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[74,342][1142,542]">
+          <node index="0" text="预售" resource-id="cn.damai:id/tv_tag" class="android.widget.TextView" bounds="[625,397][737,453]" />
+        </node>
+      </node>
+      <node index="2" text="" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[74,1100][967,1500]">
+        <node index="0" text="看台380元 可预约" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,1100][596,1300]" />
+      </node>
+      <node index="3" text="开抢提醒" resource-id="cn.damai:id/btn_buy_view" bounds="[280,2402][1142,2556]" />
+    </hierarchy>
+    """
+    monkeypatch.setattr(calibration, "connect_u2", lambda _serial=None: FakeU2Driver([reserve_sku_xml]))
+    monkeypatch.setattr(calibration, "capture_screenshot", lambda _drv: None)
+    out_path = tmp_path / "cal.json"
+    rc = calibration.run_calibrate(keyword="测试艺人", city="东莞", date="2026-12-25", price="看台380", calibration_path=out_path)
+    assert rc == 0
+    saved = calibration.load_calibration_store(out_path)[calibration.make_show_key("测试艺人", "东莞")]
+    assert saved.confirm_xy is None
+
+
+def test_fast_reject_cooldown_and_watch_round1_performance_report(capsys):
+    """验证连续 2 次 <200ms 秒拒拥堵弹窗触发自适应冷却，且 watch_mode 首轮失败时输出完整性能战报。"""
+    congestion_xml = """<hierarchy rotation="0">
+      <node index="0" text="前方拥堵，请稍后再试" package="cn.damai" bounds="[100,900][1100,1100]" />
+      <node index="1" text="继续尝试" package="cn.damai" clickable="true" enabled="true" bounds="[350,1200][850,1320]" />
+    </hierarchy>"""
+    checked_confirm_xml = """<hierarchy rotation="0">
+      <node index="0" text="确认购买" package="cn.damai" bounds="[40,100][300,180]" />
+      <node index="1" resource-id="cn.damai:id/layout_main" package="cn.damai" clickable="true" enabled="true" bounds="[74,1435][1142,1606]">
+        <node index="0" text="Attendee1" resource-id="cn.damai:id/text_name" package="cn.damai" bounds="[74,1456][240,1522]" />
+        <node index="1" resource-id="cn.damai:id/checkbox" package="cn.damai" checkable="true" checked="true" clickable="true" enabled="true" bounds="[1065,1456][1142,1533]" />
+      </node>
+      <node index="2" text="立即提交" resource-id="cn.damai:id/submit_order" package="cn.damai" clickable="true" enabled="true" bounds="[687,2403][1142,2557]" />
+    </hierarchy>"""
+    clock_t = {"v": 0.0}
+
+    def fake_sleep(sec: float) -> None:
+        clock_t["v"] += sec
+
+    cfg = TicketConfig(
+        price="看台380",
+        users=["Attendee1"],
+        preset_users=True,
+        congestion_retry_seconds=8.0,
+        watch_mode=True,
+        watch_max_minutes=0.05,  # 3秒限制，使首轮失败后立即退出打印战报
+        sound_alert=False,
+        humanize_tap=False,
+        calibration_path="",
+    )
+    bot = DamaiU2Bot(
+        cfg,
+        driver=FakeU2Driver(
+            [
+                SKU_PAGE_XML,
+                SKU_PAGE_XML,
+                checked_confirm_xml,  # 进入确认页前抓帧
+                checked_confirm_xml,  # 首帧提交
+                congestion_xml,       # 秒拒 #1 (gap=80ms < 200ms -> streak=1)
+                checked_confirm_xml,  # 重击
+                congestion_xml,       # 秒拒 #2 (gap=80ms < 200ms -> streak=2 -> 冷却250ms)
+                checked_confirm_xml,  # 重击
+                congestion_xml,       # 秒拒 #3 保险兜底
+                checked_confirm_xml,
+            ]
+        ),
+        sleep_fn=fake_sleep,
+        time_fn=lambda: clock_t["v"],
+        mono_fn=lambda: clock_t["v"],
+        debug_dump_path=None,
+    )
+    res = bot.run()
+    assert res.status == RunStatus.SOLD_OUT
+    assert int(res.metrics.get("fast_reject_cooldowns", 0)) >= 1
+    out = capsys.readouterr().out
+    assert "性能战报" in out
+    assert "拥堵突围" in out
+
+
 
 
 

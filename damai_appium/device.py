@@ -17,6 +17,16 @@ import uiautomator2 as u2
 
 from damai_appium.matcher import fast_dump_hierarchy
 
+_ORIG_SHUTIL_WHICH = shutil.which
+_ORIG_ADBUTILS_ADB_PATH = adbutils.adb_path
+_ADB_PATH_CACHE: str | None = None
+
+
+def clear_adb_path_cache() -> None:
+    """清空进程级 adb 路径缓存（仅用于测试或显式刷新环境）。"""
+    global _ADB_PATH_CACHE
+    _ADB_PATH_CACHE = None
+
 
 @dataclass(frozen=True)
 class DeviceInfo:
@@ -239,16 +249,26 @@ class AdbFastTapper:
 
 def resolve_adb_path() -> str | None:
     """
-    定位可用的 adb 可执行文件路径：
+    定位可用的 adb 可执行文件路径（默认带进程级缓存，避免每次扫描 PATH 耗时 ~90ms）：
     1. 优先查找系统 PATH 中的 adb；
     2. 回退使用 adbutils 自带内置的 adb。
     """
+    global _ADB_PATH_CACHE
+    can_cache = shutil.which is _ORIG_SHUTIL_WHICH and adbutils.adb_path is _ORIG_ADBUTILS_ADB_PATH
+    if can_cache and _ADB_PATH_CACHE:
+        return _ADB_PATH_CACHE
+
     sys_adb = shutil.which("adb")
     if sys_adb:
+        if can_cache:
+            _ADB_PATH_CACHE = sys_adb
         return sys_adb
     try:
         bundled = adbutils.adb_path()
-        return str(bundled) if bundled else None
+        res = str(bundled) if bundled else None
+        if res and can_cache:
+            _ADB_PATH_CACHE = res
+        return res
     except Exception:
         return None
 

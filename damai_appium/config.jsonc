@@ -76,8 +76,8 @@
   // 自定义离线预校准档案路径（null 表示使用默认的 damai_appium/.damai_calibration.json）
   "calibration_path": null,
 
-  // 遭遇“前方拥堵/人数过多”弹窗时的持续突围重试窗口（秒）
-  "congestion_retry_seconds": 20.0,
+  // 遭遇“前方拥堵/人数过多”弹窗时的持续突围重试窗口（秒，默认 45 秒以减少过早退出确认页）
+  "congestion_retry_seconds": 45.0,
 
   // 拟人化安全微偏移触控（在按钮热区内施加 ±5px 自然偏移）
   "humanize_tap": true,

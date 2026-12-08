@@ -24,9 +24,10 @@ UNAVAILABLE_KEYWORDS = ("缺货登记", "已售罄", "售罄", "无票", "缺货
 # 区域关键词（用于票价优先评分）
 AREA_KEYWORDS = ("看台", "内场", "VIP", "vip", "包厢", "亲子", "双人", "套票", "学生", "惠民")
 
-# 下单提交后的硬止损关键词：售罄立即停抢，校验/限购错误立即中止
+# 下单提交后的硬止损关键词：售罄立即停抢，限购/实名校验错误立即中止；漏选观演人拆出单独补救
 SUBMIT_HARD_STOP_SOLD_OUT_MARKERS = ("已售罄", "售罄", "库存不足", "余票不足", "当前票档已售罄")
-SUBMIT_HARD_STOP_ERROR_MARKERS = ("请先选择观演人", "请选择观演人", "限购", "超出限购", "实名认证")
+SUBMIT_MISSING_VIEWER_MARKERS = ("请先选择观演人", "请选择观演人", "未选择观演人")
+SUBMIT_HARD_STOP_ERROR_MARKERS = ("限购", "超出限购", "实名认证")
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _FULL_DATE_RE = re.compile(r"(?:(\d{4})[-./年])?(\d{1,2})[-./月](\d{1,2})日?")

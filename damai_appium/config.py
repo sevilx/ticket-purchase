@@ -152,7 +152,7 @@ class TicketConfig:
     blind_turbo: bool = False
     strict_price_verify: bool = False
     preset_users: bool = False
-    congestion_retry_seconds: float = 20.0
+    congestion_retry_seconds: float = 45.0
     humanize_tap: bool = True
     min_tap_interval_ms: int = 50
     blind_tap_interval_ms: int = 35
@@ -275,7 +275,7 @@ class TicketConfig:
             blind_turbo=bool(raw.get("blind_turbo", False)),
             strict_price_verify=bool(raw.get("strict_price_verify", False)),
             preset_users=bool(raw.get("preset_users", False)),
-            congestion_retry_seconds=float(raw.get("congestion_retry_seconds", 20.0)),
+            congestion_retry_seconds=float(raw.get("congestion_retry_seconds", 45.0)),
             humanize_tap=bool(raw.get("humanize_tap", True)),
             min_tap_interval_ms=int(raw.get("min_tap_interval_ms", 50)),
             blind_tap_interval_ms=int(raw.get("blind_tap_interval_ms", 35)),
