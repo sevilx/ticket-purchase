@@ -943,8 +943,8 @@ class DamaiU2Bot:
             buy_node = self._find_first_node(
                 nodes,
                 resource_ids=("cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",),
-                texts=("立即购买", "立即预订", "选座购买", "去购票"),
-                text_contains=("立即购买", "立即预订", "即将开抢"),
+                texts=("立即购买", "立即购票", "立即预订", "选座购买", "去购票", "去购买"),
+                text_contains=("立即购买", "立即购票", "立即预订", "去购买", "即将开抢"),
             )
             if buy_node is not None and buy_node.center is not None:
                 self._prelocked_buy_node = buy_node
@@ -1483,6 +1483,10 @@ class DamaiU2Bot:
                     self._tap_calibrated_xy(hot_xy)
                     self._record_step(steps, f"零点首击后仍在详情页，立即原地补击预锁定热区：{hot_xy}")
                     metrics["hot_buy_retry"] = True
+                elif retried_hot_tap and quick_state == PageState.DETAIL_PAGE:
+                    # 补击后次帧仍停留在详情页（例如倒计时刚结束或弹层遮挡），立即退出空等交回主循环持续精准点击
+                    self._cached_initial_xml = self._last_xml
+                    break
 
         wait_span = min(self.config.step_timeout, 2.0) if self.config.watch_mode else max(self.config.step_timeout * 5, 10.0)
         deadline = self._time() + wait_span
@@ -1534,9 +1538,9 @@ class DamaiU2Bot:
             # 查找购买按钮
             buy_node = self._find_first_node(
                 nodes,
-                texts=("立即购买", "立即预订", "选座购买", "去购票"),
+                texts=("立即购买", "立即购票", "立即预订", "选座购买", "去购票", "去购买"),
                 resource_ids=("cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",),
-                text_contains=("立即购买", "立即预订", "选座购买"),
+                text_contains=("立即购买", "立即购票", "立即预订", "选座购买", "去购票", "去购买"),
             )
             if (
                 buy_node is not None
@@ -1555,7 +1559,9 @@ class DamaiU2Bot:
                     and bx1 <= n.center[0] <= bx2
                     and by1 <= n.center[1] <= by2
                 )
-                if inner_texts and not any(k in inner_texts for k in ("立即购买", "立即预订", "选座购买", "去购票")):
+                if inner_texts and not any(
+                    k in inner_texts for k in ("立即购买", "立即购票", "立即预订", "选座购买", "去购票", "去购买")
+                ):
                     if ("缺货" in inner_texts or "已售罄" in inner_texts) and self.config.watch_mode:
                         return RunResult(
                             status=RunStatus.SOLD_OUT,

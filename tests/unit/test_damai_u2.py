@@ -5366,6 +5366,80 @@ def test_unavailable_or_compact_performs_skip_price_scroll_in_watch():
     assert bot._has_clipped_or_hidden_prices(parse_hierarchy_xml(tall_available_4_xml)) is True
 
 
+def test_hot_buy_retry_breaks_early_when_still_on_detail_page_after_retry():
+    """验证补击后次帧仍在详情页时立即退出快速等待并交回主循环接管，绝不空跑完 5 轮抓树。"""
+    from damai_appium.matcher import UiNode
+
+    cfg = TicketConfig(
+        city="东莞",
+        date="2026-12-25",
+        price="看台380",
+        users=["Attendee1"],
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    # 若未在 idx==1 提前 break，idx==2 将读到 LOGIN_XML 触发登录拦截；提前 break 则直接消费缓存并点击返回
+    drv = FakeU2Driver([DETAIL_PAGE_XML, DETAIL_PAGE_XML, LOGIN_XML])
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    hot_xy = (540, 2170)
+    bot._prelocked_buy_node = UiNode(
+        index=0,
+        text="立即购买",
+        content_desc="",
+        resource_id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl",
+        class_name="android.widget.FrameLayout",
+        package="cn.damai",
+        clickable=True,
+        selected=False,
+        checked=False,
+        enabled=True,
+        bounds=(60, 2100, 1020, 2240),
+    )
+    bot._just_triggered_schedule = True
+    steps: list[str] = []
+    metrics: dict[str, Any] = {}
+
+    early = bot._step_select_city_and_open_sku(steps, metrics)
+    assert early is None
+    assert drv.clicks == [hot_xy, hot_xy, hot_xy]
+    assert metrics.get("hot_buy_retry") is True
+
+
+def test_detail_page_purchase_bar_allows_lijigoupiao_with_yuyue_text():
+    """验证购买容器内同时含“预约”与“立即购票”文本时不会被误判为未开抢而跳过。"""
+    detail_lijigoupiao_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="东莞" resource-id="cn.damai:id/tv_tour_city" class="android.widget.TextView"
+            clickable="true" selected="true" enabled="true" bounds="[40,120][200,200]" />
+      <node index="1" text="" resource-id="cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
+            class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[368,2394][1181,2553]">
+        <node index="0" text="已预约 立即购票" resource-id="" class="android.widget.TextView"
+              clickable="false" enabled="true" bounds="[500,2420][1050,2520]" />
+      </node>
+    </hierarchy>
+    """
+    cfg = TicketConfig(
+        city="东莞",
+        date="2026-12-25",
+        price="看台380",
+        users=["Attendee1"],
+        sku_standby=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    drv = FakeU2Driver([detail_lijigoupiao_xml])
+    bot = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None)
+    steps: list[str] = []
+    metrics: dict[str, Any] = {}
+
+    early = bot._step_select_city_and_open_sku(steps, metrics)
+    assert early is None
+    assert (774, 2473) in drv.clicks
+
+
 
 
 
