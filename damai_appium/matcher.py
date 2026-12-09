@@ -24,6 +24,9 @@ UNAVAILABLE_KEYWORDS = ("缺货登记", "已售罄", "售罄", "无票", "缺货
 # 区域关键词（用于票价优先评分）
 AREA_KEYWORDS = ("看台", "内场", "VIP", "vip", "包厢", "亲子", "双人", "套票", "学生", "惠民")
 
+# 视野受限/遮挡类提示词（含常见 OCR 截断词）：除非目标文本明确点名，否则评分降权以优先选中同价正常视角
+OBSTRUCTED_VIEW_KEYWORDS = ("视线不佳", "视线不", "视野不佳", "视野不", "视野受限", "遮挡", "柱子", "控台")
+
 # 下单提交后的硬止损关键词：售罄立即停抢，限购/实名校验错误立即中止；漏选观演人拆出单独补救
 SUBMIT_HARD_STOP_SOLD_OUT_MARKERS = ("已售罄", "售罄", "库存不足", "余票不足", "当前票档已售罄")
 SUBMIT_MISSING_VIEWER_MARKERS = ("请先选择观演人", "请选择观演人", "未选择观演人")
@@ -540,6 +543,7 @@ def find_best_price_node(
     cleaned_target = (target_price or "").strip()
     areas, amount = _extract_price_parts(cleaned_target)
     amount_re = re.compile(rf"(?<!\d){re.escape(amount)}(?!\d)") if amount else None
+    target_wants_obstructed = any(kw in cleaned_target for kw in OBSTRUCTED_VIEW_KEYWORDS)
 
     best_score = -1
     best_node: UiNode | None = None
@@ -583,6 +587,9 @@ def find_best_price_node(
                     score += 10
                 if node.clickable:
                     score += 3
+                node_is_obstructed = any(kw in txt for kw in OBSTRUCTED_VIEW_KEYWORDS)
+                if node_is_obstructed:
+                    score += 25 if target_wants_obstructed else -35
                 if score > best_score:
                     best_score = score
                     best_node = node

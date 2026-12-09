@@ -299,9 +299,21 @@ def run_calibrate(
     eff_keyword = (keyword if keyword is not None else cfg.keyword).strip()
     eff_city = (city if city is not None else cfg.city).strip()
     eff_date = (date if date is not None else cfg.date).strip()
-    eff_date_index = date_index if date_index is not None else cfg.date_index
     eff_price = (price if price is not None else cfg.price).strip()
-    eff_price_index = price_index if price_index is not None else cfg.price_index
+    switched_show = (
+        (keyword is not None and eff_keyword != cfg.keyword)
+        or (city is not None and eff_city != cfg.city)
+    )
+    eff_date_index = (
+        date_index
+        if date_index is not None
+        else (None if (switched_show or (date is not None and eff_date != cfg.date)) else cfg.date_index)
+    )
+    eff_price_index = (
+        price_index
+        if price_index is not None
+        else (None if (switched_show or (price is not None and eff_price != cfg.price)) else cfg.price_index)
+    )
     eff_users = users if users is not None else cfg.users
 
     drv = driver if driver is not None else connect_u2(eff_serial)

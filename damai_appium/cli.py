@@ -257,6 +257,17 @@ def main_buy(argv: list[str] | None = None) -> int:
             sys.stderr = _TeeTextIO(orig_stderr, log_fp)  # type: ignore[assignment]
 
         cfg = load_config(args.config)
+        orig_kw, orig_city, orig_date, orig_price = cfg.keyword, cfg.city, cfg.date, cfg.price
+        switched_show = (
+            (args.keyword is not None and args.keyword.strip() != orig_kw)
+            or (args.city is not None and args.city.strip() != orig_city)
+        )
+        # 切换演出或覆盖日期/票档但命令行未显式指定索引时，自动清空 config.jsonc 遗留旧索引防串用
+        if args.date_index is None and (switched_show or (args.date is not None and args.date.strip() != orig_date)):
+            cfg.date_index = None
+        if args.price_index is None and (switched_show or (args.price is not None and args.price.strip() != orig_price)):
+            cfg.price_index = None
+
         if args.serial:
             cfg.device_serial = args.serial
         if args.keyword is not None:

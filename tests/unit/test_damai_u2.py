@@ -5766,6 +5766,76 @@ def test_fast_reject_cooldown_and_watch_round1_performance_report(capsys):
     assert "拥堵突围" in out
 
 
+def test_find_best_price_node_deprioritizes_obstructed_view_unless_explicitly_requested():
+    """验证正常视角票档优先于“视线不佳/遮挡”档位；明确点名或正常档缺货时仍可命中视线不佳档。"""
+    xml_both = """
+    <hierarchy rotation="0">
+      <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[74,710][960,2100]">
+        <node index="0" text="看台380元（视线不佳） 可预约" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,710][907,910]" />
+        <node index="1" text="看台380元 可预约" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,910][645,1110]" />
+        <node index="2" text="看台580元(视线不住） 氧组" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,1110][908,1310]" />
+        <node index="3" text="看台580元 可预约" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,1310][646,1510]" />
+      </node>
+    </hierarchy>
+    """
+    nodes = parse_hierarchy_xml(xml_both)
+    assert find_best_price_node(nodes, "看台380元").index == 1
+    assert find_best_price_node(nodes, "看台580").index == 3
+    assert find_best_price_node(nodes, "看台380元（视线不佳）").index == 0
+
+    xml_only_obstructed = """
+    <hierarchy rotation="0">
+      <node index="0" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" bounds="[74,710][960,1200]">
+        <node index="0" text="看台380元（视线不佳）" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,710][907,910]" />
+        <node index="1" text="看台380元 缺货登记" class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[74,910][645,1110]" />
+      </node>
+    </hierarchy>
+    """
+    nodes_fallback = parse_hierarchy_xml(xml_only_obstructed)
+    assert find_best_price_node(nodes_fallback, "看台380元").index == 0
+
+
+def test_cli_override_price_or_show_clears_stale_config_indices(tmp_path: Path, monkeypatch):
+    """验证 CLI 传 --price 改票档或 --artist/--city 切演出而未传索引时，自动清除 config.jsonc 遗留旧索引。"""
+    cfg_file = tmp_path / "custom.jsonc"
+    cfg_file.write_text(
+        """{
+          "keyword": "歌手A",
+          "city": "广州",
+          "date": "2026-12-17",
+          "date_index": 0,
+          "price": "看台380元",
+          "price_index": 0,
+          "users": ["Attendee1"]
+        }""",
+        encoding="utf-8",
+    )
+    captured: dict[str, TicketConfig] = {}
+
+    class StubBot:
+        def __init__(self, c, **_kw):
+            captured["cfg"] = c
+
+        def run(self):
+            return SimpleNamespace(is_terminal_success=True)
+
+    monkeypatch.setattr(cli, "DamaiU2Bot", StubBot)
+
+    # 1. 仅覆写 --price 且未传 --price-index -> 保留 date_index=0，清除 price_index
+    assert cli.main_buy(["--config", str(cfg_file), "--price", "看台680元"]) == 0
+    assert captured["cfg"].date_index == 0
+    assert captured["cfg"].price_index is None
+
+    # 2. 切换 --artist/--city 且未传索引 -> 同时清除遗留 date_index 与 price_index
+    assert cli.main_buy(["--config", str(cfg_file), "--artist", "歌手B", "--city", "深圳", "--price", "看台"]) == 0
+    assert captured["cfg"].date_index is None
+    assert captured["cfg"].price_index is None
+
+    # 3. 显式传入 --price-index 时保持显式指定值
+    assert cli.main_buy(["--config", str(cfg_file), "--price", "看台380元", "--price-index", "1"]) == 0
+    assert captured["cfg"].price_index == 1
+
+
 
 
 
