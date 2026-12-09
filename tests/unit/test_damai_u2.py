@@ -6925,4 +6925,420 @@ def test_adaptive_lead_time_130ms_blind_retry_confirm_xy_guard_and_network_risk_
     assert "tun0" in risks[1]
 
 
+def test_sku_title_tv_and_bottom_bar_occlusion_scroll_prevents_blind_miss():
+    """验证 title_tv 识别、扣除底部确认栏安全区、以及顺延命中贴底档时先上滑再点安全坐标。"""
+    from damai_appium.matcher import get_show_title, get_sku_bottom_safe_y, get_visible_tap_point
+
+    occluded_sku_xml = """
+    <hierarchy rotation="0">
+      <node index="0" text="" bounds="[0,0][1216,2640]" />
+      <node index="1" text="上海·测试巡回演唱会" resource-id="cn.damai:id/title_tv" package="cn.damai" bounds="[193,183][1142,240]" />
+      <node index="2" resource-id="cn.damai:id/project_detail_perform_flowlayout" package="cn.damai" bounds="[74,342][1142,542]">
+        <node index="0" text="2026-12-24" class="android.view.ViewGroup" package="cn.damai" clickable="true" selected="true" enabled="true" bounds="[74,342][1142,542]" />
+      </node>
+      <node index="3" resource-id="cn.damai:id/project_detail_perform_price_flowlayout" package="cn.damai" bounds="[74,2100][700,2560]">
+        <node index="0" text="看台380元 缺货登记" class="android.widget.FrameLayout" package="cn.damai" clickable="true" enabled="true" bounds="[74,2100][645,2300]" />
+        <node index="1" text="" class="android.widget.FrameLayout" package="cn.damai" clickable="true" enabled="true" bounds="[74,2341][645,2541]" />
+      </node>
+      <node index="4" text="" resource-id="cn.damai:id/btn_buy_bottom_div_line" package="cn.damai" bounds="[0,2372][1216,2374]" />
+      <node index="5" text="确定" resource-id="cn.damai:id/btn_buy_view" package="cn.damai" clickable="true" enabled="true" bounds="[756,2402][1142,2556]" />
+    </hierarchy>
+    """
+    nodes = parse_hierarchy_xml(occluded_sku_xml)
+    assert get_show_title(nodes) == "上海·测试巡回演唱会"
+    safe_y = get_sku_bottom_safe_y(nodes, (1216, 2640))
+    assert safe_y == 2368
+    price_nodes = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
+    assert get_visible_tap_point(price_nodes[1], (1216, 2640), max_y=safe_y) is None
+
+    scrolled_sku_xml = occluded_sku_xml.replace(
+        'bounds="[74,2100][645,2300]"', 'bounds="[74,1660][645,1860]"'
+    ).replace('bounds="[74,2341][645,2541]"', 'bounds="[74,1900][645,2100]"')
+
+    class ScrollPriceDrv(FakeU2Driver):
+        def __init__(self, pages):
+            super().__init__(pages)
+            self.swipes: list[tuple[int, int, int, int]] = []
+
+        def swipe(self, fx, fy, tx, ty, duration=0.1):
+            self.swipes.append((fx, fy, tx, ty))
+
+    drv = ScrollPriceDrv([occluded_sku_xml, occluded_sku_xml, scrolled_sku_xml, ORDER_CONFIRM_XML])
+    cfg = TicketConfig(
+        city="上海",
+        date="2026-12-24",
+        date_index=0,
+        price="看台380元",
+        price_indices=[0],
+        fallback_any_price=True,
+        users=["Attendee1"],
+        blind_turbo=True,
+        preset_users=True,
+        dry_run=True,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path="",
+    )
+    res = DamaiU2Bot(cfg, driver=drv, sleep_fn=lambda _: None, debug_dump_path=None).run()
+    assert res.status == RunStatus.DRY_RUN_DONE
+    assert len(drv.swipes) >= 1
+    assert (359, 2000) in drv.clicks
+    assert (359, 2441) not in drv.clicks
+
+
+def test_order_zero_dump_commit_with_cross_show_submit_xy_and_guards(tmp_path: Path):
+    """验证跨演出安全复用 submit_xy、DmOrderActivity displayed 0-dump盲击，以及 dry_run/stay/risk 守卫。"""
+    from damai_appium.activity_watcher import ActivityEvent
+    from damai_appium.calibration import CalibrationProfile, find_latest_valid_submit_xy, save_calibration_profile
+
+    cal_file = tmp_path / "cal_zero.json"
+    save_calibration_profile(
+        CalibrationProfile(show_key="旧低分辨|深圳", submit_xy=(810, 2170), updated_at="2026-12-09 10:00:00"),
+        path=cal_file,
+    )
+    save_calibration_profile(
+        CalibrationProfile(show_key="其他歌手|杭州", submit_xy=(914, 2480), updated_at="2026-12-04 13:26:39"),
+        path=cal_file,
+    )
+    save_calibration_profile(
+        CalibrationProfile(show_key="其他歌手|北京", submit_xy=(916, 2480), updated_at="2026-12-08 15:00:21"),
+        path=cal_file,
+    )
+    save_calibration_profile(
+        CalibrationProfile(
+            show_key="新演出|成都",
+            city="成都",
+            date="2026-12-24",
+            date_index=0,
+            price="看台680元",
+            price_index=0,
+            submit_xy=None,
+            updated_at="2026-12-09 16:00:00",
+        ),
+        path=cal_file,
+    )
+
+    from damai_appium.calibration import load_calibration_store
+
+    store = load_calibration_store(cal_file)
+    reused = find_latest_valid_submit_xy(store, viewport=(1216, 2640))
+    assert reused == ((916, 2480), "其他歌手|北京")
+
+    # 1. blind_turbo + preset_users 捕获 DmOrderActivity displayed 即 0-dump 盲击提交（在确认页抓树之前完成）
+    class ZeroDumpWatcher:
+        running = True
+
+        def __init__(self, with_risk: bool = False):
+            self.with_risk = with_risk
+
+        def now(self) -> float:
+            return 10.0
+
+        def has_seen(self, markers, kinds=(), since=None):
+            if self.with_risk and any("ContainerActivity" in m for m in markers):
+                return ActivityEvent(
+                    mono_ts=10.05,
+                    kind="displayed",
+                    package="cn.damai",
+                    activity="ContainerActivity",
+                    full_class="com.alibaba.wireless.security.open.middletier.fc.ui.ContainerActivity",
+                )
+            return None
+
+        def latest_matching(self, markers, since=None):
+            return None
+
+        def wait_for(self, markers, kinds=(), timeout=0.0, since=None):
+            if "DmOrderActivity" in markers:
+                return ActivityEvent(mono_ts=10.1, kind="displayed", package="cn.damai", activity="DmOrderActivity")
+            return None
+
+    class EventOrderDriver(FakeU2Driver):
+        def __init__(self, pages):
+            super().__init__(pages)
+            self.events: list[tuple[Any, ...]] = []
+
+        def dump_hierarchy(self):
+            xml = super().dump_hierarchy()
+            tag = "payment" if ("付款" in xml or "支付" in xml) else "other"
+            self.events.append(("dump", tag))
+            return xml
+
+        def click(self, x, y):
+            super().click(x, y)
+            self.events.append(("click", x, y))
+
+    sku_1216_xml = (
+        SKU_PAGE_XML.replace('<hierarchy rotation="0">', '<hierarchy rotation="0">\n  <node index="99" text="" package="cn.damai" bounds="[0,0][1216,2640]" />')
+        .replace('text="2026-12-30 周三 19:30"', 'text="2026-12-24 周四 19:30"')
+    )
+    drv_ok = EventOrderDriver([sku_1216_xml, sku_1216_xml, sku_1216_xml, PAYMENT_XML])
+    cfg_ok = TicketConfig(
+        keyword="新演出",
+        city="成都",
+        date="2026-12-24",
+        date_index=0,
+        price="看台680元",
+        price_index=0,
+        users=["Attendee1"],
+        blind_turbo=True,
+        preset_users=True,
+        dry_run=False,
+        humanize_tap=False,
+        sound_alert=False,
+        calibration_path=str(cal_file),
+    )
+    res_ok = DamaiU2Bot(
+        cfg_ok,
+        driver=drv_ok,
+        activity_watcher=ZeroDumpWatcher(with_risk=False),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    ).run()
+    assert res_ok.status == RunStatus.REACHED_PAYMENT
+    assert res_ok.metrics.get("order_zero_dump_commit") is True
+    assert res_ok.metrics.get("order_zero_dump_source") == "reused:其他歌手|北京"
+    assert drv_ok.events.index(("click", 916, 2480)) < drv_ok.events.index(("dump", "payment"))
+
+    # 2. dry_run / stay_on_confirm / active risk 守卫：均禁止触发 0-dump 盲击
+    checked_confirm_xml = ORDER_CONFIRM_XML.replace('checked="false"', 'checked="true"')
+    for mode_kw, watcher_inst, guard_pages in [
+        ({"dry_run": True}, ZeroDumpWatcher(with_risk=False), [ORDER_CONFIRM_XML, PAYMENT_XML]),
+        (
+            {"dry_run": False, "stay_on_confirm": True, "watch_mode": True, "max_retries": 1},
+            ZeroDumpWatcher(with_risk=False),
+            [ORDER_CONFIRM_XML, checked_confirm_xml, PAYMENT_XML],
+        ),
+    ]:
+        drv_guard = EventOrderDriver(guard_pages)
+        cfg_g = TicketConfig(
+            keyword="新演出",
+            city="成都",
+            date="2026-12-24",
+            price="看台680元",
+            users=["Attendee1"],
+            blind_turbo=True,
+            preset_users=True,
+            humanize_tap=False,
+            sound_alert=False,
+            calibration_path=str(cal_file),
+            **mode_kw,
+        )
+        bot_g = DamaiU2Bot(
+            cfg_g,
+            driver=drv_guard,
+            activity_watcher=watcher_inst,
+            sleep_fn=lambda _: None,
+            debug_dump_path=None,
+        )
+        bot_g._sku_confirm_sent_mono = 9.0
+        bot_g._last_viewport = (1216, 2640)
+        g_metrics: dict[str, Any] = {}
+        if mode_kw.get("dry_run"):
+            res_g = bot_g._step_select_users_and_commit([], g_metrics)
+            assert res_g.status == RunStatus.DRY_RUN_DONE
+        else:
+            res_g = bot_g._step_select_users_and_commit([], g_metrics)
+            assert res_g.status == RunStatus.REACHED_PAYMENT
+        assert g_metrics.get("order_zero_dump_commit") is not True
+        if mode_kw.get("dry_run"):
+            assert (916, 2480) not in drv_guard.clicks
+        elif mode_kw.get("stay_on_confirm"):
+            # stay_on_confirm 首帧必须先抓过树核验才点提交，不走 zero_dump
+            assert drv_guard.events[0][0] == "dump"
+
+    # 3. 活跃霸下风险事件时禁触发 0-dump 盲击，且滑块恢复后原地刷新 nodes 无需重复抓确认页
+    risk_watcher = ZeroDumpWatcher(with_risk=True)
+    bot_risk = DamaiU2Bot(
+        cfg_ok,
+        driver=FakeU2Driver([CAPTCHA_XML, ORDER_CONFIRM_XML, PAYMENT_XML]),
+        activity_watcher=risk_watcher,
+        pause_handler=lambda _: setattr(risk_watcher, "with_risk", False),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    bot_risk._run_exec_mono = 9.0
+    bot_risk._sku_confirm_sent_mono = 9.0
+    bot_risk._last_viewport = (1216, 2640)
+    risk_metrics: dict[str, Any] = {}
+    res_risk = bot_risk._step_select_users_and_commit([], risk_metrics)
+    assert res_risk.status == RunStatus.REACHED_PAYMENT
+    assert risk_metrics.get("order_zero_dump_commit") is not True
+
+
+def test_guard_manual_intervention_refreshes_caller_nodes_in_place():
+    """验证滑块验证恢复后，_guard_manual_intervention 会原地刷新调用方的 nodes 列表。"""
+    from damai_appium.matcher import parse_hierarchy_xml
+
+    bot = DamaiU2Bot(
+        TicketConfig(keyword="测试演唱会", price="680元", users=["Attendee1"]),
+        driver=FakeU2Driver([ORDER_CONFIRM_XML]),
+        pause_handler=lambda _: None,
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    caller_nodes = parse_hierarchy_xml(CAPTCHA_XML)
+    ref_nodes = caller_nodes
+    steps: list[str] = []
+    state = bot._guard_manual_intervention(caller_nodes, steps)
+    assert state == PageState.ORDER_CONFIRM_PAGE
+    assert caller_nodes is ref_nodes
+    assert any("提交订单" in n.combined_text for n in caller_nodes)
+
+
+def test_probe_device_ui_risks_detects_screen_lock_multiwindow_focus_and_a11y(monkeypatch):
+    """验证 probe_device_ui_risks 在熄屏/锁屏/小窗/多窗口/焦点偏离/GKD 下准确预警且干净全屏无误报。"""
+    import damai_appium.device as device
+    from damai_appium.device import probe_device_ui_risks
+
+    # 1. 熄屏 + 悬浮小窗 + 多可见 App + GKD 无障碍
+    class RiskShellDev:
+        def shell(self, _cmd):
+            return (
+                "screenState=SCREEN_STATE_OFF\n"
+                "KeyguardServiceDelegate\n"
+                "  showing=true\n"
+                "---UITASKS---\n"
+                "* Task{e01 #1 type=home I=com.android.launcher/.Launcher visible=true mode=fullscreen}\n"
+                "* Task{e02 #2 type=standard A=10580:cn.damai U=0 visible=true mode=fullscreen}\n"
+                "* Task{e03 #3 type=standard A=10464:com.aliyun.tongyi U=0 visible=true mode=freeform}\n"
+                "---UIFOCUS---\n"
+                "mCurrentFocus=Window{abc u0 com.tencent.mm/com.tencent.mm.ui.LauncherUI}\n"
+                "---UIA11Y---\n"
+                "li.songe.gkd/li.songe.gkd.service.GkdAccessibilityService"
+            )
+
+    monkeypatch.setattr(
+        device.adbutils,
+        "AdbClient",
+        lambda **_kw: SimpleNamespace(device=lambda serial=None: RiskShellDev()),
+    )
+    risks = probe_device_ui_risks("SERIAL123", "cn.damai")
+    joined = "\n".join(risks)
+    assert "熄屏" in joined
+    assert "悬浮小窗" in joined
+    assert "GKD" in joined
+
+    # 2. 亮屏未锁屏但当前焦点不在大麦 + 双全屏可见应用共存
+    class FocusAndDualShellDev:
+        def shell(self, _cmd):
+            return (
+                "screenState=SCREEN_STATE_ON\n"
+                "KeyguardServiceDelegate\n"
+                "  showing=false\n"
+                "---UITASKS---\n"
+                "* Task{e01 #1 type=standard A=10580:cn.damai U=0 visible=true mode=fullscreen}\n"
+                "* Task{e02 #2 type=standard A=10459:com.tencent.mm U=0 visible=true mode=fullscreen}\n"
+                "---UIFOCUS---\n"
+                "mCurrentFocus=Window{def u0 com.tencent.mm/com.tencent.mm.ui.LauncherUI}\n"
+                "---UIA11Y---\n"
+                "null"
+            )
+
+    monkeypatch.setattr(
+        device.adbutils,
+        "AdbClient",
+        lambda **_kw: SimpleNamespace(device=lambda serial=None: FocusAndDualShellDev()),
+    )
+    risks2 = probe_device_ui_risks("SERIAL123", "cn.damai")
+    joined2 = "\n".join(risks2)
+    assert "多个可见应用" in joined2
+    assert "com.tencent.mm" in joined2
+
+    # 3. 干净全屏独占大麦（含 Keyguard 无关节点与嵌套子任务）应返回空列表
+    class CleanShellDev:
+        def shell(self, _cmd):
+            return (
+                "screenState=SCREEN_STATE_ON\n"
+                "KeyguardServiceDelegate\n"
+                "  showing=false\n"
+                "OtherPanelController:\n"
+                "  showing=true\n"
+                "---UITASKS---\n"
+                "* Task{e00 #1 type=home I=com.android.launcher/.Launcher visible=false mode=fullscreen}\n"
+                "* Task{e02 #2 type=standard A=10580:cn.damai U=0 visible=true mode=fullscreen}\n"
+                "* Task{e02b #3 type=standard A=10580:cn.damai U=0 visible=true mode=fullscreen}\n"
+                "* Task{e03 #4 type=standard A=10459:com.tencent.mm U=0 visible=false mode=fullscreen}\n"
+                "---UIFOCUS---\n"
+                "mCurrentFocus=Window{123 u0 cn.damai/.trade.newtradeorder.ui.projectdetail.ui.activity.ProjectDetailActivity}\n"
+                "---UIA11Y---\n"
+                "null"
+            )
+
+    monkeypatch.setattr(
+        device.adbutils,
+        "AdbClient",
+        lambda **_kw: SimpleNamespace(device=lambda serial=None: CleanShellDev()),
+    )
+    assert probe_device_ui_risks("SERIAL123", "cn.damai") == []
+
+
+def test_prewarm_keeps_screen_awake_and_env_check_reports_ui_risks_and_drift(monkeypatch, tmp_path: Path, capsys):
+    """验证倒计时预热亮屏保活（优先 keyevent(224)，回退 screen_on）与 damai-check UI/时钟差提示。"""
+    import damai_appium.inspector as inspector
+    from damai_appium.device import DeviceInfo, DeviceTimingProbe
+
+    # 1. _prewarm_before_drop 优先使用持久 Shell keyevent(224)，无 tapper 时回退 driver.screen_on()
+    keyevents: list[int] = []
+    screen_ons: list[bool] = []
+
+    class DrvWithTapper(FakeU2Driver):
+        def __init__(self):
+            super().__init__([DETAIL_PAGE_XML])
+            self._damai_fast_tapper = SimpleNamespace(keyevent=lambda code: keyevents.append(code) or True, keepalive=lambda: None)
+
+    bot1 = DamaiU2Bot(
+        TicketConfig(keyword="测试", price="680元", users=["Attendee1"]),
+        driver=DrvWithTapper(),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    bot1._prewarm_before_drop(None, [])
+    assert keyevents == [224]
+
+    class DrvWithScreenOn(FakeU2Driver):
+        def __init__(self):
+            super().__init__([DETAIL_PAGE_XML])
+
+        def screen_on(self):
+            screen_ons.append(True)
+
+    bot2 = DamaiU2Bot(
+        TicketConfig(keyword="测试", price="680元", users=["Attendee1"]),
+        driver=DrvWithScreenOn(),
+        sleep_fn=lambda _: None,
+        debug_dump_path=None,
+    )
+    bot2._prewarm_before_drop(None, [])
+    assert screen_ons == [True]
+
+    # 2. run_env_check 输出 UI 稳定性提醒与手机时钟差 >80ms 警告
+    cfg_file = tmp_path / "cfg.jsonc"
+    cfg_file.write_text('{"keyword":"测试演出","price":"380元","users":["Attendee1"]}', encoding="utf-8")
+
+    monkeypatch.setattr(inspector, "resolve_adb_path", lambda: "adb.exe")
+    monkeypatch.setattr(inspector, "list_devices", lambda: [DeviceInfo(serial="SER001", state="device", model="Test", android_version="17")])
+    monkeypatch.setattr(inspector, "is_package_installed", lambda _s, _p="cn.damai": True)
+    monkeypatch.setattr(inspector, "probe_device_network_risks", lambda _s: [])
+    monkeypatch.setattr(inspector, "probe_device_ui_risks", lambda _s, _p="cn.damai": ["检测到手机存在悬浮小窗"])
+    monkeypatch.setattr(
+        inspector,
+        "ServerClock",
+        lambda: SimpleNamespace(sync=lambda **_kw: SimpleNamespace(source="mtop", offset_ms=-100.0, min_rtt_ms=30.0, recommended_lead_ms=110)),
+    )
+    monkeypatch.setattr(
+        inspector,
+        "probe_device_timing",
+        lambda _s: DeviceTimingProbe(min_rtt_ms=10.0, oneway_ms=5.0, phone_offset_vs_local_ms=50.0),
+    )
+
+    rc = inspector.run_env_check(config_path=cfg_file)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "UI 稳定性提醒：检测到手机存在悬浮小窗" in out
+    assert "手机与大麦服务器时钟差：+150.0ms" in out
+    assert ">80ms" in out
+
+
+
 

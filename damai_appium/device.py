@@ -498,3 +498,108 @@ def probe_device_network_risks(serial: str | None) -> list[str]:
     except Exception:
         return []
     return risks
+
+
+def probe_device_ui_risks(serial: str | None, package_name: str = "cn.damai") -> list[str]:
+    """
+    只读检测真机屏幕、锁屏、多窗口（小窗/分屏）、前台焦点与易冲突无障碍服务状态。
+
+    绝不修改手机任何系统设置，仅返回人类可读的中文预警列表，便于赛前主动消除误触与焦点抢占风险。
+    """
+    if not serial:
+        return []
+    risks: list[str] = []
+    try:
+        client = adbutils.AdbClient(host="127.0.0.1", port=5037)
+        dev = client.device(serial=serial)
+        cmd = (
+            'dumpsys window policy 2>/dev/null; '
+            'echo "---UITASKS---"; '
+            'dumpsys window visible-apps 2>/dev/null; '
+            'echo "---UIFOCUS---"; '
+            'dumpsys window 2>/dev/null | grep -E "mCurrentFocus=|mFocusedApp="; '
+            'echo "---UIA11Y---"; '
+            'settings get secure enabled_accessibility_services 2>/dev/null'
+        )
+        out = dev.shell(cmd)
+        if "---UITASKS---" not in out:
+            return []
+        policy_part, rest = out.split("---UITASKS---", 1)
+        tasks_part, rest2 = rest.split("---UIFOCUS---", 1) if "---UIFOCUS---" in rest else (rest, "")
+        focus_part, a11y_part = rest2.split("---UIA11Y---", 1) if "---UIA11Y---" in rest2 else (rest2, "")
+
+        # 1. 检测熄屏与锁屏状态（仅统计 KeyguardServiceDelegate 区块及明确锁屏标记，避免误报）
+        screen_off = "screenState=SCREEN_STATE_OFF" in policy_part
+        locked = False
+        in_keyguard_block = False
+        for line in policy_part.splitlines():
+            stripped = line.strip()
+            if "KeyguardServiceDelegate" in stripped:
+                in_keyguard_block = True
+                continue
+            if in_keyguard_block:
+                if stripped.startswith("showing=true"):
+                    locked = True
+                    break
+                if not stripped or stripped.endswith(":") or "Controller" in stripped or "Policy" in stripped:
+                    if "=" not in stripped:
+                        in_keyguard_block = False
+            if "isStatusBarKeyguard=true" in stripped or "mDreamingLockscreen=true" in stripped:
+                locked = True
+        if screen_off:
+            risks.append("检测到手机当前处于熄屏状态，开抢前请点亮屏幕并确保大麦停留目标演出页。")
+        elif locked:
+            risks.append("检测到手机当前处于锁屏界面，开抢前请先解锁并让大麦独占前台。")
+
+        # 2. 检测可见任务中的分屏、悬浮小窗、画中画及多应用同屏竞争
+        multi_mode_markers = ("mode=freeform", "mode=multi-window", "mode=split-screen", "mode=pinned")
+        has_floating_or_split = False
+        visible_apps: list[str] = []
+        for line in tasks_part.splitlines():
+            if "Task{" not in line or "visible=true" not in line:
+                continue
+            low = line.lower()
+            if "type=home" in low or "launcher" in low:
+                continue
+            if any(m in low for m in multi_mode_markers):
+                has_floating_or_split = True
+            m_pkg = re.search(r"\bA=\d+:([a-zA-Z0-9_.-]+)", line) or re.search(
+                r"\bI=([a-zA-Z0-9_.-]+)/", line
+            )
+            pkg_name = m_pkg.group(1) if m_pkg else ""
+            if pkg_name and pkg_name not in visible_apps:
+                visible_apps.append(pkg_name)
+
+        if has_floating_or_split:
+            risks.append(
+                "检测到手机存在悬浮小窗、分屏或画中画窗口，易吞掉触控点击或偏移坐标，请关闭所有小窗并保持大麦全屏显示。"
+            )
+        elif len(visible_apps) >= 2:
+            risks.append(
+                f"检测到屏幕同时存在多个可见应用（{', '.join(visible_apps)}），可能干扰坐标命中或焦点抢占，建议关闭多余窗口。"
+            )
+
+        # 3. 亮屏且未锁屏时，检测当前焦点是否偏离目标 App
+        if not screen_off and not locked:
+            m_focus = re.search(r"mCurrentFocus=Window\{[^}]*\s+([a-zA-Z0-9_.-]+)/[^\s}]+\}", focus_part)
+            if m_focus:
+                focus_pkg = m_focus.group(1)
+                if focus_pkg and focus_pkg != package_name and "keyguard" not in focus_pkg.lower():
+                    risks.append(
+                        f"检测到当前焦点位于 {focus_pkg} 而非大麦（{package_name}），开抢前请切回大麦目标演出页面并保持独占全屏。"
+                    )
+
+        # 4. 检测已知易抢占无障碍或误触跳广告的第三方工具
+        a11y_text = a11y_part.strip()
+        if a11y_text and a11y_text.lower() not in ("null", "none"):
+            matched_tools: list[str] = []
+            for marker, label in (("gkd", "GKD"), ("autojs", "AutoJS"), ("autox", "AutoX")):
+                if marker in a11y_text.lower() and label not in matched_tools:
+                    matched_tools.append(label)
+            if matched_tools:
+                risks.append(
+                    f"检测到已启用辅助/跳广告无障碍服务（{', '.join(matched_tools)}），可能占用 UiAutomation 通道或误点弹窗，建议开抢前暂时关闭。"
+                )
+    except Exception:
+        return []
+    return risks

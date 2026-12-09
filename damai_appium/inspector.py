@@ -15,7 +15,15 @@ from typing import Any
 
 from damai_appium.clock import ServerClock
 from damai_appium.config import DEFAULT_CONFIG_PATH, TicketConfig, load_config
-from damai_appium.device import connect_u2, is_package_installed, list_devices, probe_device_network_risks, resolve_adb_path
+from damai_appium.device import (
+    connect_u2,
+    is_package_installed,
+    list_devices,
+    probe_device_network_risks,
+    probe_device_timing,
+    probe_device_ui_risks,
+    resolve_adb_path,
+)
 from damai_appium.matcher import (
     DEFAULT_PERFORM_CONTAINER_ID,
     DEFAULT_PRICE_CONTAINER_ID,
@@ -170,8 +178,11 @@ def run_env_check(config_path: str | Path | None = None) -> int:
     if not online_devices or not damai_installed_on_online:
         all_ok = False
     elif online_devices:
+        target_pkg = cfg.package_name if cfg else "cn.damai"
         for risk_msg in probe_device_network_risks(online_devices[0].serial):
             print(f"      ⚠️  网络加速提醒：{risk_msg}")
+        for ui_msg in probe_device_ui_risks(online_devices[0].serial, target_pkg):
+            print(f"      ⚠️  UI 稳定性提醒：{ui_msg}")
 
     # 5. 大麦服务器对时（不阻塞总体通过，失败仅告警）
     try:
@@ -180,6 +191,24 @@ def run_env_check(config_path: str | Path | None = None) -> int:
             f"[5/5] 服务器对时：✅ {sync_res.source} | 偏移={sync_res.offset_ms:+.1f}ms | "
             f"Min RTT={sync_res.min_rtt_ms:.1f}ms | 建议提前量={sync_res.recommended_lead_ms}ms"
         )
+        if online_devices:
+            try:
+                timing = probe_device_timing(online_devices[0].serial)
+            except Exception:
+                timing = None
+            if timing is not None:
+                print(
+                    f"      📱 ADB 通道延迟：最小RTT {timing.min_rtt_ms:.1f}ms | "
+                    f"单程估算 {timing.oneway_ms:.1f}ms"
+                )
+                if timing.phone_offset_vs_local_ms is not None:
+                    phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - sync_res.offset_ms, 1)
+                    print(f"      🕒 手机与大麦服务器时钟差：{phone_vs_server_ms:+.1f}ms")
+                    if abs(phone_vs_server_ms) > 80.0:
+                        print(
+                            f"      ⚠️  手机与大麦服务器时钟差达 {phone_vs_server_ms:+.1f}ms（>80ms），"
+                            "建议赛前重新开关一次手机「自动设置时间」或飞行模式刷新对时！"
+                        )
     except Exception as exc:
         print(f"[5/5] 服务器对时：⚠️ 暂时无法连接大麦校时接口（将回退本地时钟）：{exc}")
 

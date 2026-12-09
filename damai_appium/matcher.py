@@ -292,8 +292,13 @@ def get_selected_ticket_count(nodes: list[UiNode], unit_price: float | None = No
 
 
 def get_show_title(nodes: list[UiNode]) -> str:
-    """提取当前演出标题（兼容选票页 `tv_title`、详情页 `info_v2_title_tv1` 及悬浮顶栏 `project_detail_title_bar_title`）。"""
-    for rid in ("cn.damai:id/tv_title", "cn.damai:id/info_v2_title_tv1", "cn.damai:id/project_detail_title_bar_title"):
+    """提取当前演出标题（兼容选票页 `tv_title`/`title_tv`、详情页 `info_v2_title_tv1` 及悬浮顶栏 `project_detail_title_bar_title`）。"""
+    for rid in (
+        "cn.damai:id/tv_title",
+        "cn.damai:id/title_tv",
+        "cn.damai:id/info_v2_title_tv1",
+        "cn.damai:id/project_detail_title_bar_title",
+    ):
         for n in nodes:
             if n.resource_id == rid and n.combined_text:
                 return n.combined_text
@@ -875,31 +880,67 @@ def get_viewport_size(nodes: list[UiNode]) -> tuple[int, int]:
     return (0, 0)
 
 
+def get_sku_bottom_safe_y(
+    nodes: list[UiNode],
+    viewport: tuple[int, int] | None = None,
+) -> int:
+    """
+    计算选票页底部固定确认栏之上的安全可点击最大 Y 坐标，避免误点进遮挡底栏触发空枪：
+    - 识别 `btn_buy_bottom_div_line` / `btn_buy_bottom_div` / `btn_buy_view` / `btn_buy`；
+    - 返回其顶部最小 y1 - 4；未识别到底栏时回退为视口高度 vh（未知视口返回 0）。
+    """
+    _, vh = viewport if viewport is not None else get_viewport_size(nodes)
+    bottom_rids = (
+        "cn.damai:id/btn_buy_bottom_div_line",
+        "cn.damai:id/btn_buy_bottom_div",
+        "cn.damai:id/btn_buy_view",
+        "cn.damai:id/btn_buy",
+    )
+    bottom_tops = [
+        n.bounds[1]
+        for n in nodes
+        if n.resource_id in bottom_rids
+        and n.bounds is not None
+        and (vh <= 0 or n.bounds[1] >= int(vh * 0.65))
+    ]
+    if bottom_tops:
+        return max(0, min(bottom_tops) - 4)
+    return vh if vh > 0 else 0
+
+
 def get_visible_tap_point(
     node: UiNode,
     viewport: tuple[int, int],
     min_visible_ratio: float = 0.5,
+    max_y: int | None = None,
 ) -> tuple[int, int] | None:
     """
-    计算控件节点在当前屏幕视口内的安全可点中心点：
-    - 若视口尺寸未知 (<= 0)，直接返回 node.center；
-    - 否则计算节点边界与 [0, 0, vw, vh] 的可见交集，仅当交集宽高均达到原控件的
-      min_visible_ratio（默认 50%）时放行，并返回交集中心，实现滑入动画半屏抢跑且绝不点出屏幕外。
+    计算控件节点在当前屏幕安全视口内的可点中心点：
+    - 扣除可选上界 `max_y`（如 SKU 底部确认栏顶部 y）与视口 `[0, 0, vw, vh]` 交集；
+    - 仅当安全交集宽高均达到原控件的 min_visible_ratio（默认 50%）时放行，并返回交集中心。
     """
     if node.bounds is None:
         return None
     vw, vh = viewport
-    if vw <= 0 or vh <= 0:
-        return node.center
     x1, y1, x2, y2 = node.bounds
     w = x2 - x1
     h = y2 - y1
     if w <= 0 or h <= 0:
         return None
+    has_max_y = max_y is not None and max_y > 0
+    if vw <= 0 or vh <= 0:
+        if not has_max_y:
+            return node.center
+        vy1 = max(0, y1)
+        vy2 = min(max_y, y2)  # type: ignore[arg-type]
+        if vy2 <= vy1 or (vy2 - vy1) / h < min_visible_ratio:
+            return None
+        return (x1 + x2) // 2, (vy1 + vy2) // 2
+    eff_vh = min(vh, max_y) if has_max_y else vh  # type: ignore[arg-type]
     vx1 = max(0, x1)
     vy1 = max(0, y1)
     vx2 = min(vw, x2)
-    vy2 = min(vh, y2)
+    vy2 = min(eff_vh, y2)
     if vx2 <= vx1 or vy2 <= vy1:
         return None
     if (vx2 - vx1) / w < min_visible_ratio or (vy2 - vy1) / h < min_visible_ratio:

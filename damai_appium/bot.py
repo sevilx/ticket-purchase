@@ -26,7 +26,9 @@ from damai_appium.alert import play_captcha_alert, play_payment_alert, play_seat
 from damai_appium.calibration import (
     DEFAULT_CALIBRATION_PATH,
     CalibrationProfile,
+    find_latest_valid_submit_xy,
     find_matching_profile,
+    is_valid_submit_xy,
     load_calibration_store,
     make_show_key,
     save_calibration_profile,
@@ -38,6 +40,7 @@ from damai_appium.device import (
     ensure_damai_foreground,
     probe_device_network_risks,
     probe_device_timing,
+    probe_device_ui_risks,
 )
 from damai_appium.matcher import (
     DEFAULT_PERFORM_CONTAINER_ID,
@@ -59,6 +62,7 @@ from damai_appium.matcher import (
     get_selected_bottom_price,
     get_selected_ticket_count,
     get_show_title,
+    get_sku_bottom_safe_y,
     get_viewport_size,
     get_visible_tap_point,
     is_attendee_picker_sheet,
@@ -202,6 +206,7 @@ class DamaiU2Bot:
         self._last_xml: str = ""
         self._cached_initial_xml: str = ""
         self._last_tap_mono: float | None = None
+        self._last_viewport: tuple[int, int] = (0, 0)
         self._prelocked_buy_node: UiNode | None = None
         self._prelocked_buy_status: str = "unknown"
         self._resolved_date_index: int | None = None
@@ -226,6 +231,7 @@ class DamaiU2Bot:
         self._last_congestion_btn_xy: tuple[int, int] | None = None
         self._last_manual_pause_sec: float = 0.0
         self._alt_date_refreshed_this_round: bool = False
+        self._last_screen_awake_mono: float = 0.0
 
     def _ensure_activity_watcher(self) -> Any | None:
         """在真机极速模式（或测试注入）下启动常驻 logcat 事件监听器，失败静默降级。"""
@@ -311,12 +317,16 @@ class DamaiU2Bot:
             xml_str = self._cached_initial_xml
             self._cached_initial_xml = ""
             self._last_xml = xml_str
-            return parse_hierarchy_xml(xml_str)
-        drv = self._ensure_driver()
-        xml_str = fast_dump_hierarchy(drv)
-        self._cached_initial_xml = ""
-        self._last_xml = xml_str
-        return parse_hierarchy_xml(xml_str)
+        else:
+            drv = self._ensure_driver()
+            xml_str = fast_dump_hierarchy(drv)
+            self._cached_initial_xml = ""
+            self._last_xml = xml_str
+        parsed = parse_hierarchy_xml(xml_str)
+        vp = get_viewport_size(parsed)
+        if vp[0] > 0 and vp[1] > 0:
+            self._last_viewport = vp
+        return parsed
 
     def _calibration_file_path(self) -> Path | None:
         """确定校准档案落盘路径；单测注入假时钟时默认禁用磁盘读写，避免受本地缓存干扰。"""
@@ -728,7 +738,7 @@ class DamaiU2Bot:
                         self._sleep(0.25)
                         if self._detect_active_risk_event() is not None:
                             continue
-                        nodes = self._dump_nodes()
+                        nodes[:] = self._dump_nodes()
                         state = detect_page_state(nodes)
                         if state != PageState.CAPTCHA_OR_VERIFY:
                             break
@@ -737,7 +747,7 @@ class DamaiU2Bot:
                 if metrics is not None:
                     metrics["captcha_pauses"] = int(metrics.get("captcha_pauses", 0)) + 1
                     metrics["captcha_pause_sec"] = round(float(metrics.get("captcha_pause_sec", 0.0)) + paused, 2)
-                nodes = self._dump_nodes()
+                nodes[:] = self._dump_nodes()
                 risk_ev = self._detect_active_risk_event()
                 state = PageState.CAPTCHA_OR_VERIFY if risk_ev is not None else detect_page_state(nodes)
                 if state != PageState.CAPTCHA_OR_VERIFY:
@@ -756,7 +766,7 @@ class DamaiU2Bot:
                     seat_deadline = self._time() + 90.0
                     while self._time() < seat_deadline:
                         self._sleep(0.2)
-                        nodes = self._dump_nodes()
+                        nodes[:] = self._dump_nodes()
                         state = detect_page_state(nodes)
                         if state != PageState.SEAT_SELECT_PAGE:
                             self._record_step(steps, f"选座完成，自动接管继续（当前页面={state.value}）")
@@ -768,7 +778,7 @@ class DamaiU2Bot:
                 self._record_step(steps, "暂停等待人工登录")
                 self.pause_handler(reason)
 
-            nodes = self._dump_nodes()
+            nodes[:] = self._dump_nodes()
             risk_ev = self._detect_active_risk_event()
             state = PageState.CAPTCHA_OR_VERIFY if risk_ev is not None else detect_page_state(nodes)
         return state
@@ -986,6 +996,9 @@ class DamaiU2Bot:
         """判断票档容器是否被多场次挤出屏幕底边、严重裁切或目标索引尚未露出视口。"""
         vp = get_viewport_size(nodes)
         vh = vp[1] if vp[1] > 0 else 2640
+        safe_bottom_y = get_sku_bottom_safe_y(nodes, vp)
+        if safe_bottom_y <= 0:
+            safe_bottom_y = vh
         perform_items = get_container_clickable_items(nodes, DEFAULT_PERFORM_CONTAINER_ID)
         price_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
 
@@ -1007,17 +1020,17 @@ class DamaiU2Bot:
                 return True
             if target_node.bounds is not None and (target_node.bounds[3] - target_node.bounds[1]) < 60:
                 return True
-            if get_visible_tap_point(target_node, vp) is None:
+            if get_visible_tap_point(target_node, vp, max_y=safe_bottom_y) is None:
                 return True
 
-        # 当多场次占满屏幕导致底部仅露出 <= 2 个票档卡片且底部贴边/被裁切时，需要继续下滑露出全部票档与加号
+        # 当多场次占满屏幕导致底部仅露出 <= 2 个票档卡片且底部贴近安全上界/被底栏裁切时，下滑露出全部票档与加号
         clipped_bottom = any(
-            n.bounds is not None and ((n.bounds[3] - n.bounds[1]) < 60 or n.bounds[3] >= vh - 60)
+            n.bounds is not None and ((n.bounds[3] - n.bounds[1]) < 60 or n.bounds[3] >= safe_bottom_y - 8)
             for n in price_items
         )
         if clipped_bottom and len(price_items) <= 2:
             return True
-        if all(n.bounds is not None and n.bounds[3] >= vh - 60 for n in price_items):
+        if all(n.bounds is not None and n.bounds[3] >= safe_bottom_y - 8 for n in price_items):
             return True
         return False
 
@@ -1137,12 +1150,44 @@ class DamaiU2Bot:
             return "ready"
         return "ready" if (buy_node.enabled and not buy_node.is_unavailable) else "unknown"
 
+    def _keep_screen_awake(self) -> bool:
+        """
+        倒计时期间幂等点亮屏幕以防止自动熄屏：
+        优先经持久 ADB Shell 发送 KEYCODE_WAKEUP(224)（已亮屏时无感且不抢焦点），否则回退 driver.screen_on()。
+        """
+        drv = self.driver
+        if drv is None:
+            return False
+        self._last_screen_awake_mono = self._mono()
+        tapper = getattr(drv, "_damai_fast_tapper", None)
+        if tapper is not None and hasattr(tapper, "keyevent"):
+            try:
+                if tapper.keyevent(224):
+                    return True
+            except Exception:
+                pass
+        screen_on = getattr(drv, "screen_on", None)
+        if callable(screen_on):
+            try:
+                screen_on()
+                return True
+            except Exception:
+                pass
+        return False
+
+    def _maybe_keep_screen_awake(self, interval_sec: float = 20.0) -> bool:
+        """按固定间隔节流触发屏幕唤醒，避免长挂机等待期间频繁调用。"""
+        if self._last_screen_awake_mono <= 0.0 or (self._mono() - self._last_screen_awake_mono) >= interval_sec:
+            return self._keep_screen_awake()
+        return False
+
     def _prewarm_before_drop(
         self,
         clock: ServerClock | None = None,
         steps: list[str] | None = None,
     ) -> None:
-        """零点前 5s / 2s 唤醒并保活持久 ADB Shell 通道、ActivityWatcher、HTTP 连接，并复检补锁热区坐标。"""
+        """零点前 5s / 2s 唤醒并保活屏幕、持久 ADB Shell 通道、ActivityWatcher、HTTP 连接，并复检补锁热区坐标。"""
+        self._keep_screen_awake()
         try:
             drv = self.driver
             tapper = getattr(drv, "_damai_fast_tapper", None) if drv is not None else None
@@ -1336,17 +1381,26 @@ class DamaiU2Bot:
                     warn_net = f"⚠️ 网络加速提醒：{net_risk}"
                     print(f"  {warn_net}", flush=True)
                     self._record_step(step_list, warn_net)
+                for ui_risk in probe_device_ui_risks(serial, self.config.package_name):
+                    warn_ui = f"⚠️ UI 稳定性提醒：{ui_risk}"
+                    print(f"  {warn_ui}", flush=True)
+                    self._record_step(step_list, warn_ui)
 
             prewarms: list[tuple[float, Callable[[], None]]] = [
                 (5.0, lambda: self._prewarm_before_drop(clock, step_list)),
                 (2.0, lambda: self._prewarm_before_drop(clock, step_list)),
             ]
             use_recents_pre = bool(self.config.sku_standby and self._standby_armed_on_sku)
+
+            def _on_sync_tick(rem: float) -> None:
+                self._maybe_keep_screen_awake(20.0)
+                print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True)
+
             try:
                 clock.wait_until(
                     target_dt,
                     lead_time_ms=effective_lead_ms,
-                    on_tick=lambda rem: print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True),
+                    on_tick=_on_sync_tick,
                     prewarm_callbacks=prewarms,
                     pre_trigger_ms=300.0 if use_recents_pre else 0.0,
                     on_pre_trigger=(lambda: self._trigger_recents_pause(step_list)) if use_recents_pre else None,
@@ -1355,7 +1409,7 @@ class DamaiU2Bot:
                 clock.wait_until(
                     target_dt,
                     lead_time_ms=effective_lead_ms,
-                    on_tick=lambda rem: print(f"⏳ [服务器对齐] 距开抢还有 {rem:.1f} 秒...", flush=True),
+                    on_tick=_on_sync_tick,
                 )
             self._cached_initial_xml = ""
             self._start_time_triggered = True
@@ -1364,7 +1418,7 @@ class DamaiU2Bot:
             print(f"⚡ 准点触发（已提前 {effective_lead_ms}ms 抢跑）！", flush=True)
             return
 
-        # 未开启服务器对时时的本地高精度等待（同步支持 5s/2s 保活与 -300ms 预切最近任务）
+        # 未开启服务器对时时的本地高精度等待（同步支持 5s/2s 保活、20s 屏幕防熄屏与 -300ms 预切最近任务）
         fired_warms: set[float] = set()
         did_local_pre = False
         use_recents_pre = bool(self.config.sku_standby and self._standby_armed_on_sku)
@@ -1386,6 +1440,7 @@ class DamaiU2Bot:
                 self._trigger_recents_pause(step_list)
                 continue
             if remaining > 5.0:
+                self._maybe_keep_screen_awake(20.0)
                 print(f"⏳ 距离开抢还有 {remaining:.1f} 秒...", flush=True)
                 self._sleep(min(remaining - 2.0, 5.0))
             elif remaining > 0.06:
@@ -2236,15 +2291,51 @@ class DamaiU2Bot:
         vp_now = get_viewport_size(nodes)
 
         def _try_commit_on_cur_nodes(cur_nodes: list[UiNode]) -> bool:
+            nonlocal nodes
             live_node, chosen_idx, is_fb, _chosen_txt = self._resolve_price_node_with_fallbacks(
                 cur_nodes, primary_price_idx
             )
             cur_vp = get_viewport_size(cur_nodes)
-            target_xy = (
-                (get_visible_tap_point(live_node, cur_vp) or live_node.center)
-                if live_node is not None
-                else None
-            )
+            target_xy: tuple[int, int] | None = None
+            if live_node is not None:
+                safe_bottom_y = get_sku_bottom_safe_y(cur_nodes, cur_vp)
+                safe_pt = get_visible_tap_point(
+                    live_node,
+                    cur_vp,
+                    max_y=safe_bottom_y if safe_bottom_y > 0 else None,
+                )
+                if safe_pt is None and chosen_idx is not None:
+                    # 顺延或目标票档被底部确认栏遮挡时，先上滑露出安全热区再重新采样，防止空枪瞬补
+                    scrolled_nodes, scrolled_fb = self._ensure_prices_in_view(
+                        cur_nodes,
+                        target_price_index=chosen_idx,
+                        steps=steps,
+                    )
+                    if scrolled_fb:
+                        cur_nodes = scrolled_nodes
+                        nodes = scrolled_nodes
+                        cur_vp = get_viewport_size(cur_nodes)
+                        live_node2, chosen_idx2, is_fb2, _ = self._resolve_price_node_with_fallbacks(
+                            cur_nodes, primary_price_idx
+                        )
+                        if live_node2 is not None:
+                            live_node = live_node2
+                            chosen_idx = chosen_idx2
+                            is_fb = is_fb2
+                        safe_bottom_y = get_sku_bottom_safe_y(cur_nodes, cur_vp)
+                        safe_pt = get_visible_tap_point(
+                            live_node,
+                            cur_vp,
+                            max_y=safe_bottom_y if safe_bottom_y > 0 else None,
+                        )
+                if safe_pt is None and live_node.bounds is not None and safe_bottom_y > 0:
+                    bx1, by1, bx2, _by2 = live_node.bounds
+                    if by1 < safe_bottom_y - 20:
+                        safe_pt = ((bx1 + bx2) // 2, (max(0, by1) + safe_bottom_y - 6) // 2)
+                if safe_pt is not None:
+                    target_xy = safe_pt
+                elif safe_bottom_y <= 0:
+                    target_xy = live_node.center
             if (
                 target_xy is None
                 and allow_cal_xy_blind
@@ -3264,6 +3355,30 @@ class DamaiU2Bot:
             return True
         return False
 
+    def _resolve_zero_dump_submit_xy(self) -> tuple[tuple[int, int] | None, str]:
+        """
+        为确认订单页 `0-dump` 盲击提交解析合法提交坐标：
+        1) 优先取当前演出校准档案内的 `submit_xy`；
+        2) 若当前演出首次开抢尚无自有 `submit_xy`，则按同屏幕右下角热区从本机最新校准档案安全复用。
+        """
+        vp = self._last_viewport if self._last_viewport[0] > 0 else None
+        if self._cal_profile is not None and is_valid_submit_xy(self._cal_profile.submit_xy, vp):
+            return self._cal_profile.submit_xy, "current_profile"
+
+        store = self._in_memory_cal_store
+        if store is None:
+            cal_path = self._calibration_file_path()
+            if cal_path is not None:
+                store = load_calibration_store(cal_path)
+                self._in_memory_cal_store = store
+                self._in_memory_cal_path = cal_path
+        if store:
+            reused = find_latest_valid_submit_xy(store, viewport=vp)
+            if reused is not None:
+                xy, src_key = reused
+                return xy, f"reused:{src_key}"
+        return None, ""
+
     def _step_select_users_and_commit(
         self,
         steps: list[str],
@@ -3273,6 +3388,7 @@ class DamaiU2Bot:
         t_start = self._mono()
         drv = self._ensure_driver()
         watcher = self._ensure_activity_watcher()
+        zero_dump_done = False
         if watcher is not None and self._sku_confirm_sent_mono is not None:
             ev = watcher.wait_for(
                 ("DmOrderActivity", "AlipayGphone"),
@@ -3282,6 +3398,38 @@ class DamaiU2Bot:
             )
             if ev is not None:
                 metrics["logcat_wakes"] = int(metrics.get("logcat_wakes", 0)) + 1
+                ev_desc = f"{ev.package} {ev.activity}"
+                if "AlipayGphone" in ev_desc:
+                    play_payment_alert(self.config.sound_alert)
+                    metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    self._record_step(steps, "检测到切入支付宝收银台，已安全停手")
+                    return RunResult(
+                        status=RunStatus.REACHED_PAYMENT,
+                        message="🎉 订单已提交并进入支付宝收银台！请立即在手机上手动完成支付。",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+                if (
+                    "DmOrderActivity" in ev_desc
+                    and self.config.blind_turbo
+                    and self.config.preset_users
+                    and not self.config.dry_run
+                    and self.config.if_commit_order
+                    and not self.config.stay_on_confirm
+                    and self._detect_active_risk_event() is None
+                ):
+                    zero_xy, xy_src = self._resolve_zero_dump_submit_xy()
+                    if zero_xy is not None:
+                        self._tap_calibrated_xy(zero_xy)
+                        self._recorded_cal["submit_xy"] = zero_xy
+                        metrics["order_fast_commit"] = True
+                        metrics["order_zero_dump_commit"] = True
+                        metrics["order_zero_dump_source"] = xy_src
+                        self._record_step(
+                            steps,
+                            f"[0-dump盲击提交] 捕获 DmOrderActivity displayed 即瞬击提交：{zero_xy}（来源={xy_src}）",
+                        )
+                        zero_dump_done = True
 
         deadline = self._time() + max(self.config.step_timeout * 2, 4.0)
         nodes: list[UiNode] = []
@@ -3289,105 +3437,107 @@ class DamaiU2Bot:
         sku_recovery_count = 0
         last_recovery_mono = t_start
 
-        while self._time() < deadline:
-            nodes = self._dump_nodes()
-            state = self._guard_manual_intervention(nodes, steps, metrics)
-            if state == PageState.PAYMENT_PAGE:
-                play_payment_alert(self.config.sound_alert)
-                metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+        if not zero_dump_done:
+            while self._time() < deadline:
+                nodes = self._dump_nodes()
+                state = self._guard_manual_intervention(nodes, steps, metrics)
+                if state == PageState.PAYMENT_PAGE:
+                    play_payment_alert(self.config.sound_alert)
+                    metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    return RunResult(
+                        status=RunStatus.REACHED_PAYMENT,
+                        message="已进入付款收银台页面，请在手机上手动完成支付！",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+                if self._dismiss_congestion_or_notice(nodes, steps, metrics):
+                    continue
+                if state == PageState.ORDER_CONFIRM_PAGE:
+                    # 确认页坚守回流模式下绝不盲打跳过核验，交由后续完整核验补齐并确认勾选生效再提交
+                    if self.config.stay_on_confirm:
+                        break
+                    missing_visible = (
+                        self._find_visible_unchecked_users(nodes)
+                        if self.config.preset_users and self.config.users
+                        else []
+                    )
+                    user_pts: list[tuple[int, int]] = []
+                    if missing_visible:
+                        for u_name, u_target in missing_visible:
+                            if u_target.center is not None:
+                                user_pts.append(u_target.center)
+                            else:
+                                self._click_node(u_target)
+                            self._record_step(steps, f"[预设观演人首帧补漏] 自动勾选观演人：{u_name}")
+                        metrics["preset_users_rescued"] = True
+                        metrics["preset_users_rescued_count"] = (
+                            int(metrics.get("preset_users_rescued_count", 0)) + len(missing_visible)
+                        )
+
+                    cal_submit_xy: tuple[int, int] | None = None
+                    if (
+                        self.config.blind_turbo
+                        and self.config.preset_users
+                        and not self.config.dry_run
+                        and self.config.if_commit_order
+                    ):
+                        quick_submit = self._find_submit_button(nodes)
+                        cal_submit_xy = (
+                            quick_submit.center
+                            if quick_submit is not None and quick_submit.center is not None
+                            else (self._cal_profile.submit_xy if self._cal_profile else None)
+                        )
+
+                    if cal_submit_xy is not None:
+                        if user_pts:
+                            # 首帧补勾与盲打提交打包入同一顺序子 shell，杜绝并发异步点击乱序或互相吞点
+                            self._tap_combo_xy([*user_pts, cal_submit_xy])
+                        else:
+                            self._tap_calibrated_xy(cal_submit_xy)
+                        self._recorded_cal["submit_xy"] = cal_submit_xy
+                        self._record_step(steps, f"[盲打首帧抢跑] 确认订单页瞬击提交：{cal_submit_xy}")
+                        metrics["order_fast_commit"] = True
+                        # 跳过后续重复提交直接进入拥堵突围循环
+                        nodes = []
+                    elif user_pts:
+                        self._tap_combo_xy(user_pts)
+                    break
+
+                if (
+                    state not in (PageState.SKU_SELECT_PAGE, PageState.HOME_OR_MINE_PAGE)
+                    and not is_attendee_picker_sheet(nodes)
+                    and any(
+                        self._find_first_node(nodes, texts=(u,), text_contains=(u,)) is not None for u in self.config.users
+                    )
+                ):
+                    break
+
+                now_mono = self._mono()
+                if (
+                    state == PageState.SKU_SELECT_PAGE
+                    and sku_recovery_count < 3
+                    and (now_mono - last_recovery_mono) >= 0.18
+                    and self._try_in_place_sku_recovery(nodes, steps)
+                ):
+                    sku_recovery_count += 1
+                    metrics["sku_recoveries"] = sku_recovery_count
+                    last_recovery_mono = self._mono()
+                    continue
+
+                if poll_sec > 0:
+                    self._sleep(poll_sec)
+            else:
                 return RunResult(
-                    status=RunStatus.REACHED_PAYMENT,
-                    message="已进入付款收银台页面，请在手机上手动完成支付！",
+                    status=RunStatus.FAILED,
+                    message="等待进入“确认订单”页面超时。",
                     steps=steps,
                     metrics=metrics,
                 )
-            if self._dismiss_congestion_or_notice(nodes, steps, metrics):
-                continue
-            if state == PageState.ORDER_CONFIRM_PAGE:
-                # 确认页坚守回流模式下绝不盲打跳过核验，交由后续完整核验补齐并确认勾选生效再提交
-                if self.config.stay_on_confirm:
-                    break
-                missing_visible = (
-                    self._find_visible_unchecked_users(nodes)
-                    if self.config.preset_users and self.config.users
-                    else []
-                )
-                user_pts: list[tuple[int, int]] = []
-                if missing_visible:
-                    for u_name, u_target in missing_visible:
-                        if u_target.center is not None:
-                            user_pts.append(u_target.center)
-                        else:
-                            self._click_node(u_target)
-                        self._record_step(steps, f"[预设观演人首帧补漏] 自动勾选观演人：{u_name}")
-                    metrics["preset_users_rescued"] = True
-                    metrics["preset_users_rescued_count"] = (
-                        int(metrics.get("preset_users_rescued_count", 0)) + len(missing_visible)
-                    )
-
-                cal_submit_xy: tuple[int, int] | None = None
-                if (
-                    self.config.blind_turbo
-                    and self.config.preset_users
-                    and not self.config.dry_run
-                    and self.config.if_commit_order
-                ):
-                    quick_submit = self._find_submit_button(nodes)
-                    cal_submit_xy = (
-                        quick_submit.center
-                        if quick_submit is not None and quick_submit.center is not None
-                        else (self._cal_profile.submit_xy if self._cal_profile else None)
-                    )
-
-                if cal_submit_xy is not None:
-                    if user_pts:
-                        # 首帧补勾与盲打提交打包入同一顺序子 shell，杜绝并发异步点击乱序或互相吞点
-                        self._tap_combo_xy([*user_pts, cal_submit_xy])
-                    else:
-                        self._tap_calibrated_xy(cal_submit_xy)
-                    self._recorded_cal["submit_xy"] = cal_submit_xy
-                    self._record_step(steps, f"[盲打首帧抢跑] 确认订单页瞬击提交：{cal_submit_xy}")
-                    metrics["order_fast_commit"] = True
-                    # 跳过后续重复提交直接进入拥堵突围循环
-                    nodes = []
-                elif user_pts:
-                    self._tap_combo_xy(user_pts)
-                break
-
-            if (
-                state not in (PageState.SKU_SELECT_PAGE, PageState.HOME_OR_MINE_PAGE)
-                and not is_attendee_picker_sheet(nodes)
-                and any(
-                    self._find_first_node(nodes, texts=(u,), text_contains=(u,)) is not None for u in self.config.users
-                )
-            ):
-                break
-
-            now_mono = self._mono()
-            if (
-                state == PageState.SKU_SELECT_PAGE
-                and sku_recovery_count < 3
-                and (now_mono - last_recovery_mono) >= 0.18
-                and self._try_in_place_sku_recovery(nodes, steps)
-            ):
-                sku_recovery_count += 1
-                metrics["sku_recoveries"] = sku_recovery_count
-                last_recovery_mono = self._mono()
-                continue
-
-            if poll_sec > 0:
-                self._sleep(poll_sec)
-        else:
-            return RunResult(
-                status=RunStatus.FAILED,
-                message="等待进入“确认订单”页面超时。",
-                steps=steps,
-                metrics=metrics,
-            )
 
         # 勾选观演人（坚守模式强制逐一核验并复核勾选生效；普通预设模式首轮直冲提交）
-        if self.config.preset_users and not self.config.stay_on_confirm:
-            self._record_step(steps, "跳过观演人勾选（preset_users=true，信任大麦预选）")
+        if zero_dump_done or (self.config.preset_users and not self.config.stay_on_confirm):
+            if not zero_dump_done:
+                self._record_step(steps, "跳过观演人勾选（preset_users=true，信任大麦预选）")
         else:
             stay_mode = bool(self.config.stay_on_confirm)
             nodes, selected_now, early_fail = self._select_missing_users(
@@ -3465,6 +3615,7 @@ class DamaiU2Bot:
         next_retry_wait_sec = self._next_confirm_retry_wait_sec(0.0)
         last_deep_rescue_mono = -1e9
         fast_reject_streak = 0
+        zero_dump_user_checked = False
 
         def _guard_with_pause_sync(cur_nodes: list[UiNode]) -> PageState:
             nonlocal pay_deadline, last_submit_mono, fast_reject_streak
@@ -3636,14 +3787,33 @@ class DamaiU2Bot:
                             metrics=metrics,
                         )
 
-                # 开启 preset_users 且撞退避或拥堵仍卡确认页时，先免滑屏核验可见区，再按 3s 冷却允许深度上滑补救
+                # 0-dump 首帧若仍停留在确认页，先免滑屏核验可见区观演人是否掉勾，不耗用深度翻页冷却
+                if (
+                    zero_dump_done
+                    and not zero_dump_user_checked
+                    and self.config.preset_users
+                    and self.config.users
+                ):
+                    zero_dump_user_checked = True
+                    retry_submit = self._find_submit_button(nodes)
+                    sub_xy = (
+                        retry_submit.center
+                        if retry_submit is not None and retry_submit.center is not None
+                        else (self._cal_profile.submit_xy if (self.config.blind_turbo and self._cal_profile) else None)
+                    )
+                    nodes, patched_submitted = self._patch_visible_unchecked_users(
+                        nodes, steps, metrics, submit_xy=sub_xy
+                    )
+                    if patched_submitted:
+                        last_submit_mono = self._mono()
+                        next_retry_wait_sec = self._next_confirm_retry_wait_sec(last_submit_mono - confirm_loop_start)
+                        continue
+
+                # 开启 preset_users 且撞退避或拥堵仍卡确认页时，先免滑屏补勾再触发深度翻页补救
                 if (
                     self.config.preset_users
                     and self.config.users
-                    and (
-                        int(metrics.get("toast_submit_retries", 0)) >= 2
-                        or int(metrics.get("congestion_hits", 0)) >= 4
-                    )
+                    and (int(metrics.get("toast_submit_retries", 0)) >= 2 or int(metrics.get("congestion_hits", 0)) >= 4)
                     and (self._mono() - last_deep_rescue_mono) >= 3.0
                 ):
                     last_deep_rescue_mono = self._mono()

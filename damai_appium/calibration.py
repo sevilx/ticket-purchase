@@ -157,6 +157,43 @@ def merge_calibration_profile(
     return merged
 
 
+def is_valid_submit_xy(
+    xy: tuple[int, int] | None,
+    viewport: tuple[int, int] | None = None,
+) -> bool:
+    """校验确认订单页“立即提交”坐标是否落在右下角合法安全热区内，防异分辨率误击。"""
+    if xy is None or xy[0] <= 0 or xy[1] <= 0:
+        return False
+    if viewport is not None and viewport[0] > 0 and viewport[1] > 0:
+        vw, vh = viewport
+        if xy[0] < int(vw * 0.65) or xy[1] < int(vh * 0.85):
+            return False
+    return True
+
+
+def find_latest_valid_submit_xy(
+    store: dict[str, CalibrationProfile],
+    viewport: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int], str] | None:
+    """
+    从全库校准档案中筛选最近一次有效的确认页提交坐标 `submit_xy`（同机同布局可跨演出安全复用）。
+    按 `updated_at` 降序（同时间戳按逆序优先取最新录入）检索，并做分辨率右下角热区校验。
+    """
+    if not store:
+        return None
+    candidates = [
+        (prof.updated_at or "", idx, prof)
+        for idx, prof in enumerate(store.values())
+        if is_valid_submit_xy(prof.submit_xy, viewport)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, _, best = candidates[0]
+    assert best.submit_xy is not None
+    return best.submit_xy, best.show_key
+
+
 def save_calibration_profile(
     profile: CalibrationProfile,
     path: Path | None = None,
