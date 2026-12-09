@@ -113,10 +113,10 @@ def main_clock(argv: list[str] | None = None) -> int:
                     # 手机 - 服务器 = (手机 - 本机) + (本机 - 服务器) = (手机 - 本机) - (服务器 - 本机)
                     phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - res.offset_ms, 1)
                     print(f"🕒 手机与大麦服务器时钟差：{phone_vs_server_ms:+.1f} ms")
-                    if abs(phone_vs_server_ms) > 150.0:
+                    if abs(phone_vs_server_ms) > 80.0:
                         print(
-                            f"⚠️  手机时钟与大麦服务器偏差达 {phone_vs_server_ms:+.1f} ms（>150ms），"
-                            "开抢请以服务器校时为准，避免仅看手机页面倒计时提前或滞后！"
+                            f"⚠️  手机时钟与大麦服务器偏差达 {phone_vs_server_ms:+.1f} ms（>80ms），"
+                            "开抢请以服务器校时为准；建议赛前在手机设置重新开关一次「自动设置时间」或飞行模式触发对时！"
                         )
         except Exception:
             pass
@@ -191,6 +191,22 @@ def main_calibrate(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _parse_int_list(raw: str, flag_name: str) -> list[int]:
+    """解析逗号分隔的非负整数列表（兼容中文逗号），非法项抛出中文 ValueError。"""
+    parts = [p.strip() for p in raw.replace("，", ",").split(",") if p.strip()]
+    out: list[int] = []
+    for p in parts:
+        try:
+            val = int(p)
+        except ValueError as exc:
+            raise ValueError(f"参数错误：{flag_name} 包含非整数项 '{p}'。") from exc
+        if val < 0:
+            raise ValueError(f"参数错误：{flag_name} 不能包含负数 {val}。")
+        if val not in out:
+            out.append(val)
+    return out
+
+
 def main_buy(argv: list[str] | None = None) -> int:
     """手机端极速自动选票与回流票监控主入口。"""
     _ensure_utf8_stdio()
@@ -202,8 +218,16 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument("--city", help="覆盖目标城市（如 深圳）", default=None)
     parser.add_argument("--date", help="覆盖目标日期/场次（如 2026-12-31）", default=None)
     parser.add_argument("--date-index", type=int, help="覆盖隐藏日期时的场次索引（从 0 开始）", default=None)
+    parser.add_argument("--date-indices", help="备选场次索引优先级列表（逗号分隔，如 0,1）", default=None)
     parser.add_argument("--price", help="覆盖目标票档（如 看台680元）", default=None)
     parser.add_argument("--price-index", type=int, help="覆盖票档索引兜底（从 0 开始）", default=None)
+    parser.add_argument("--prices", help="备选票档文案优先级列表（逗号分隔，如 看台488元,看台688元）", default=None)
+    parser.add_argument("--price-indices", help="备选票档索引优先级列表（逗号分隔，如 0,1,2）", default=None)
+    parser.add_argument(
+        "--fallback-any-price",
+        action="store_true",
+        help="当指定的首选与备选票档均缺货时，按当前页可用顺序顺延至任意有票档位",
+    )
     parser.add_argument("--users", help="覆盖观演人姓名列表（逗号分隔，如 Attendee1,Attendee2）", default=None)
     parser.add_argument("--dry-run", action="store_true", help="仅演练到选完观演人，不点击提交订单")
     parser.add_argument("--start-time", help="覆盖开抢时间，格式 'YYYY-MM-DD HH:MM:SS'", default=None)
@@ -263,9 +287,17 @@ def main_buy(argv: list[str] | None = None) -> int:
             or (args.city is not None and args.city.strip() != orig_city)
         )
         # 切换演出或覆盖日期/票档但命令行未显式指定索引时，自动清空 config.jsonc 遗留旧索引防串用
-        if args.date_index is None and (switched_show or (args.date is not None and args.date.strip() != orig_date)):
+        if (
+            args.date_index is None
+            and args.date_indices is None
+            and (switched_show or (args.date is not None and args.date.strip() != orig_date))
+        ):
             cfg.date_index = None
-        if args.price_index is None and (switched_show or (args.price is not None and args.price.strip() != orig_price)):
+        if (
+            args.price_index is None
+            and args.price_indices is None
+            and (switched_show or (args.price is not None and args.price.strip() != orig_price))
+        ):
             cfg.price_index = None
 
         if args.serial:
@@ -280,10 +312,27 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.date = args.date.strip()
         if args.date_index is not None:
             cfg.date_index = args.date_index
+        if args.date_indices is not None:
+            parsed_d_indices = _parse_int_list(args.date_indices, "--date-indices")
+            cfg.date_indices = parsed_d_indices
+            if args.date_index is None and parsed_d_indices:
+                cfg.date_index = parsed_d_indices[0]
         if args.price is not None:
             cfg.price = args.price.strip()
         if args.price_index is not None:
             cfg.price_index = args.price_index
+        if args.prices is not None:
+            parsed_prices = [p.strip() for p in args.prices.replace("，", ",").split(",") if p.strip()]
+            cfg.prices = parsed_prices
+            if args.price is None and parsed_prices:
+                cfg.price = parsed_prices[0]
+        if args.price_indices is not None:
+            parsed_p_indices = _parse_int_list(args.price_indices, "--price-indices")
+            cfg.price_indices = parsed_p_indices
+            if args.price_index is None and parsed_p_indices:
+                cfg.price_index = parsed_p_indices[0]
+        if args.fallback_any_price:
+            cfg.fallback_any_price = True
         if args.users is not None:
             parsed_users = [u.strip() for u in args.users.replace("，", ",").split(",") if u.strip()]
             cfg.users = parsed_users
@@ -330,6 +379,16 @@ def main_buy(argv: list[str] | None = None) -> int:
         mode_label = "盲打极速档" if cfg.blind_turbo else ("极速流水线" if cfg.turbo_mode else "标准模式")
         standby_label = f"开启(兜底{cfg.sku_standby_fallback_ms}ms)" if cfg.sku_standby else "关闭"
         stay_label = " | 确认页坚守=开启" if cfg.stay_on_confirm else ""
+        fallback_parts: list[str] = []
+        if len(cfg.effective_date_indices) > 1:
+            fallback_parts.append(f"场次顺延={','.join(str(i) for i in cfg.effective_date_indices)}")
+        if len(cfg.effective_price_indices) > 1:
+            fallback_parts.append(f"票档顺延={','.join(str(i) for i in cfg.effective_price_indices)}")
+        elif len(cfg.effective_prices) > 1:
+            fallback_parts.append(f"备选票档={','.join(cfg.effective_prices)}")
+        if cfg.fallback_any_price:
+            fallback_parts.append("缺货任选=开启")
+        fallback_label = (" | " + " | ".join(fallback_parts)) if fallback_parts else ""
         print(
             f"🎫 任务配置：表演者={cfg.keyword or '(当前打开的演出)'} | 城市={cfg.city or '不限'} | "
             f"日期={cfg.date or '不限'} | 票档={cfg.price or f'index={cfg.price_index}'} | "
@@ -337,7 +396,7 @@ def main_buy(argv: list[str] | None = None) -> int:
             f"模式={mode_label} | 选票守点={standby_label} | 预选观演人={'开启' if cfg.preset_users else '关闭'} | "
             f"严格核价={'开启' if cfg.strict_price_verify else '关闭'} | "
             f"回流监控={'开启' if cfg.watch_mode else '关闭'} | "
-            f"演练模式={'是' if cfg.dry_run else '否'}{stay_label}"
+            f"演练模式={'是' if cfg.dry_run else '否'}{stay_label}{fallback_label}"
         )
         if cfg.start_time:
             print(

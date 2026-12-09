@@ -34,32 +34,41 @@ _MAX_EVENTS = 256
 
 @dataclass(frozen=True)
 class ActivityEvent:
-    """单条解析后的页面生命周期事件。"""
+    """单条解析后的页面生命周期事件（含完整类名以便精确识别霸下等安全风控子包）。"""
 
     mono_ts: float
     kind: str  # "started" | "resumed" | "displayed"
     package: str
     activity: str
+    full_class: str = ""
+
+
+def _split_component_full(component: str) -> tuple[str, str, str]:
+    """将 `pkg/cls` 或全限定类名拆分为 `(package, short_activity, full_class)`。"""
+    cleaned = (component or "").strip()
+    if not cleaned:
+        return "", "", ""
+    if "/" in cleaned:
+        pkg, cls_name = cleaned.split("/", 1)
+        pkg = pkg.strip()
+        cls_name = cls_name.strip()
+        full_cls = f"{pkg}{cls_name}" if cls_name.startswith(".") else cls_name
+        short_cls = cls_name.split(".")[-1]
+        return pkg, short_cls, full_cls
+    short_cls = cleaned.split(".")[-1]
+    pkg_part = cleaned.rsplit(".", 1)[0] if "." in cleaned else cleaned
+    return pkg_part, short_cls, cleaned
 
 
 def _split_component(component: str) -> tuple[str, str]:
     """将 `pkg/cls` 或全限定类名拆分为 `(package, short_activity)`。"""
-    cleaned = (component or "").strip()
-    if not cleaned:
-        return "", ""
-    if "/" in cleaned:
-        pkg, cls_name = cleaned.split("/", 1)
-        pkg = pkg.strip()
-        short_cls = cls_name.strip().split(".")[-1]
-        return pkg, short_cls
-    short_cls = cleaned.split(".")[-1]
-    pkg_part = cleaned.rsplit(".", 1)[0] if "." in cleaned else cleaned
-    return pkg_part, short_cls
+    pkg, short_cls, _ = _split_component_full(component)
+    return pkg, short_cls
 
 
-def parse_logcat_activity_line(line: str) -> tuple[str, str, str] | None:
+def parse_logcat_activity_line_full(line: str) -> tuple[str, str, str, str] | None:
     """
-    从单行 logcat 输出解析 `(kind, package, short_activity)`。
+    从单行 logcat 输出解析 `(kind, package, short_activity, full_class)`。
     非目标 Activity 生命周期日志返回 None。
     """
     if not line:
@@ -67,30 +76,42 @@ def parse_logcat_activity_line(line: str) -> tuple[str, str, str] | None:
 
     m = _WM_LAUNCH_RE.search(line)
     if m:
-        pkg, act = _split_component(m.group(1))
-        return ("displayed", pkg, act) if act else None
+        pkg, act, full_cls = _split_component_full(m.group(1))
+        return ("displayed", pkg, act, full_cls) if act else None
 
     m = _WM_RESUME_RE.search(line)
     if m:
-        pkg, act = _split_component(m.group(1))
-        return ("resumed", pkg, act) if act else None
+        pkg, act, full_cls = _split_component_full(m.group(1))
+        return ("resumed", pkg, act, full_cls) if act else None
 
     m = _WM_CREATE_RE.search(line)
     if m:
-        pkg, act = _split_component(m.group(1))
-        return ("started", pkg, act) if act else None
+        pkg, act, full_cls = _split_component_full(m.group(1))
+        return ("started", pkg, act, full_cls) if act else None
 
     m = _SYS_DISPLAYED_RE.search(line)
     if m:
-        pkg, act = _split_component(f"{m.group(1)}/{m.group(2)}")
-        return ("displayed", pkg, act) if act else None
+        pkg, act, full_cls = _split_component_full(f"{m.group(1)}/{m.group(2)}")
+        return ("displayed", pkg, act, full_cls) if act else None
 
     m = _SYS_START_RE.search(line)
     if m:
-        pkg, act = _split_component(f"{m.group(1)}/{m.group(2)}")
-        return ("started", pkg, act) if act else None
+        pkg, act, full_cls = _split_component_full(f"{m.group(1)}/{m.group(2)}")
+        return ("started", pkg, act, full_cls) if act else None
 
     return None
+
+
+def parse_logcat_activity_line(line: str) -> tuple[str, str, str] | None:
+    """
+    从单行 logcat 输出解析 `(kind, package, short_activity)`。
+    非目标 Activity 生命周期日志返回 None。
+    """
+    parsed = parse_logcat_activity_line_full(line)
+    if parsed is None:
+        return None
+    kind, pkg, act, _ = parsed
+    return kind, pkg, act
 
 
 class ActivityWatcher:
@@ -168,15 +189,16 @@ class ActivityWatcher:
                 for line in stdout:
                     if self._stopping:
                         break
-                    parsed = parse_logcat_activity_line(line)
+                    parsed = parse_logcat_activity_line_full(line)
                     if parsed is None:
                         continue
-                    kind, pkg, act = parsed
+                    kind, pkg, act, full_cls = parsed
                     ev = ActivityEvent(
                         mono_ts=self._mono(),
                         kind=kind,
                         package=pkg,
                         activity=act,
+                        full_class=full_cls,
                     )
                     with self._cond:
                         self._events.append(ev)
@@ -241,7 +263,7 @@ class ActivityWatcher:
         if kinds and ev.kind not in kinds:
             return False
         for marker in markers:
-            if marker in ev.activity or marker in ev.package:
+            if marker in ev.activity or marker in ev.package or (ev.full_class and marker in ev.full_class):
                 return True
         return False
 
@@ -257,6 +279,15 @@ class ActivityWatcher:
                 if self._match_event(ev, markers, kinds, since):
                     return ev
         return None
+
+    def latest_matching(
+        self,
+        markers: tuple[str, ...],
+        kinds: tuple[str, ...] = ("displayed", "resumed", "started"),
+        since: float | None = None,
+    ) -> ActivityEvent | None:
+        """返回缓冲队列中最近一次匹配的生命周期事件，未命中返回 None。"""
+        return self.has_seen(markers, kinds=kinds, since=since)
 
     def wait_for(
         self,

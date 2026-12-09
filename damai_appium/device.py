@@ -7,6 +7,7 @@ Android 真机 ADB 探测与 uiautomator2 连接封装模块。
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -457,3 +458,43 @@ def ensure_damai_foreground(driver: Any, package_name: str = "cn.damai") -> str:
 
     driver.app_start(package_name, stop=False)
     return ""
+
+
+def probe_device_network_risks(serial: str | None) -> list[str]:
+    """
+    检测手机系统全局代理与 VPN 隧道（tun/ppp/wg）状态。
+
+    大麦 9.0.39 的 NetworkStatusMonitor 会监听代理与 VPN 变更，触发 XQUIC(HTTP/3 0-RTT)
+    与 TNet 传输策略快速降级并累计风控环境变化计数，因此赛前检测到时应给出明确提示。
+    """
+    if not serial:
+        return []
+    risks: list[str] = []
+    try:
+        client = adbutils.AdbClient(host="127.0.0.1", port=5037)
+        dev = client.device(serial=serial)
+        out = dev.shell('settings get global http_proxy; echo "---NET---"; ip link show 2>/dev/null')
+        if "---NET---" in out:
+            proxy_part, net_part = out.split("---NET---", 1)
+        else:
+            proxy_part, net_part = out, ""
+        proxy_val = proxy_part.strip()
+        if proxy_val and proxy_val.lower() not in ("null", ":0", "none", "0"):
+            risks.append(
+                f"检测到手机已设置系统全局代理 ({proxy_val})，可能触发大麦 NetworkStatusMonitor 降级并关闭 HTTP/3 (XQUIC) 加速，建议开抢前关闭抓包/代理。"
+            )
+        vpn_ifaces: list[str] = []
+        for line in net_part.splitlines():
+            m = re.match(r"^\d+:\s+([a-zA-Z0-9_.-]+)[@:]", line.strip())
+            if not m:
+                continue
+            iface = m.group(1)
+            if re.match(r"^(?:tun|ppp|wg)\d+$", iface) and ("UP" in line or "UNKNOWN" in line):
+                vpn_ifaces.append(iface)
+        if vpn_ifaces:
+            risks.append(
+                f"检测到手机活跃 VPN/代理隧道网卡 ({', '.join(vpn_ifaces)})，易导致大麦 XQUIC 降级或延迟抖动并增加风控状态切换计数，建议赛前断开 VPN。"
+            )
+    except Exception:
+        return []
+    return risks

@@ -128,8 +128,9 @@ class ServerClock:
                 min_rtt = sorted_by_rtt[0][0]
                 avg_rtt = sum(r[0] for r in records) / len(records)
 
-                # 将最稳定一条样本作为单调时钟基准锚点
+                # 将最稳定单调时钟对应服务器时间戳按中位数偏移对齐，消除单次采样异常漂移
                 best_sample = top_k[0]
+                aligned_server_ms = best_sample[3] + (median_offset - best_sample[1])
                 # 推荐提前量：半个往返网络延迟 + 本机/USB约55ms传输开销，上限 200ms
                 rec_lead = int(max(40, min(200, round(min_rtt / 2.0 + 55.0))))
 
@@ -142,7 +143,7 @@ class ServerClock:
                     samples_count=len(records),
                     recommended_lead_ms=rec_lead,
                     synced_at_mono=best_sample[2],
-                    server_ms_at_anchor=best_sample[3],
+                    server_ms_at_anchor=aligned_server_ms,
                 )
                 self.last_sync = result
                 return result
@@ -206,7 +207,7 @@ class ServerClock:
 
             remaining_sec = remaining_ms / 1000.0
 
-            # 距开抢约 15 秒时执行一次临门再校时，消除长倒计时晶振漂移
+            # 距开抢约 15 秒时执行一次临门再校时，若临门 RTT 显著劣化则自动回退优质旧锚点
             if (
                 not did_resync
                 and self.last_sync is not None
@@ -214,10 +215,13 @@ class ServerClock:
                 and 4.0 <= remaining_sec <= resync_before_sec
             ):
                 did_resync = True
+                prev_sync = self.last_sync
                 try:
-                    self.sync(samples=4, warmup=0, timeout=1.5)
+                    new_sync = self.sync(samples=4, warmup=0, timeout=1.5)
+                    if new_sync.min_rtt_ms > max(prev_sync.min_rtt_ms * 1.5, prev_sync.min_rtt_ms + 30.0):
+                        self.last_sync = prev_sync
                 except Exception:
-                    pass
+                    self.last_sync = prev_sync
                 continue
 
             # 开抢前指定时间窗口触发网络/ADB 通道保活

@@ -35,6 +35,7 @@ from damai_appium.matcher import (
     get_show_title,
     get_viewport_size,
     is_sku_in_reserve_mode,
+    is_sku_unlocked_for_purchase,
     parse_hierarchy_xml,
 )
 from damai_appium.vision import capture_screenshot, enrich_container_nodes_with_ocr, ocr_recognize_nodes
@@ -114,12 +115,13 @@ def make_show_key(keyword: str = "", city: str = "", show_title: str = "") -> st
     return f"default|{ct}" if ct else "default"
 
 
-def load_calibration_store(path: Path = DEFAULT_CALIBRATION_PATH) -> dict[str, CalibrationProfile]:
+def load_calibration_store(path: Path | None = None) -> dict[str, CalibrationProfile]:
     """读取本地校准档案字典；文件不存在或格式损坏时安全返回空字典。"""
-    if not path.exists():
+    target_path = path if path is not None else DEFAULT_CALIBRATION_PATH
+    if not target_path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(target_path.read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(raw, dict):
@@ -157,17 +159,18 @@ def merge_calibration_profile(
 
 def save_calibration_profile(
     profile: CalibrationProfile,
-    path: Path = DEFAULT_CALIBRATION_PATH,
+    path: Path | None = None,
 ) -> CalibrationProfile:
     """读取现有档案、合并目标演出增量数据并写回磁盘。"""
+    target_path = path if path is not None else DEFAULT_CALIBRATION_PATH
     if not profile.updated_at:
         profile.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    store = load_calibration_store(path)
+    store = load_calibration_store(target_path)
     merged = merge_calibration_profile(store.get(profile.show_key), profile)
     store[merged.show_key] = merged
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {k: v.to_dict() for k, v in store.items()}
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    target_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return merged
 
 
@@ -287,13 +290,14 @@ def run_calibrate(
     price: str | None = None,
     price_index: int | None = None,
     users: list[str] | None = None,
-    calibration_path: Path = DEFAULT_CALIBRATION_PATH,
+    calibration_path: Path | None = None,
     driver: Any | None = None,
 ) -> int:
     """
     连接真机采集当前大麦页面的索引与热区坐标并持久化到 `.damai_calibration.json`。
     支持从详情页 / 选票页 / 确认订单页分步多次调用增量累积。
     """
+    target_cal_path = calibration_path if calibration_path is not None else DEFAULT_CALIBRATION_PATH
     cfg = load_config(config_path)
     eff_serial = serial or cfg.device_serial
     eff_keyword = (keyword if keyword is not None else cfg.keyword).strip()
@@ -480,14 +484,12 @@ def run_calibrate(
         if is_sku_in_reserve_mode(nodes):
             print("  ! 当前选票页处于预约态，跳过记录 confirm_xy（防止预约居中按钮在开售后落入死区）。")
         else:
-            confirm_btn = _pick_first(
-                nodes,
-                resource_ids=("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy"),
-                texts=("确定", "立即购买", "去结算"),
-            )
-            if confirm_btn and confirm_btn.center:
+            confirm_btn = is_sku_unlocked_for_purchase(nodes)
+            if confirm_btn is not None and confirm_btn.center:
                 profile.confirm_xy = confirm_btn.center
                 print(f"  ✓ 已记录选票确认按钮坐标 confirm_xy={confirm_btn.center}")
+            else:
+                print("  ! 未检测到已解锁的可下单确认按钮（确定/立即购买/去结算），跳过记录 confirm_xy。")
 
     elif state == PageState.ORDER_CONFIRM_PAGE:
         if eff_users:
@@ -503,9 +505,9 @@ def run_calibrate(
         print("⚠️  请先在手机上打开目标演出的【详情页】、【选场次/票档页】或【确认订单页】后再运行校准。")
         return 1
 
-    saved = save_calibration_profile(profile, path=calibration_path)
+    saved = save_calibration_profile(profile, path=target_cal_path)
     print("-" * 60)
-    print(f"💾 校准档案已保存至：{calibration_path}")
+    print(f"💾 校准档案已保存至：{target_cal_path}")
     print(
         f"当前已累计：date_index={saved.date_index} | price_index={saved.price_index} | "
         f"buy_xy={saved.buy_xy} | date_xy={saved.date_xy} | price_xy={saved.price_xy} | "

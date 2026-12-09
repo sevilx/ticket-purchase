@@ -134,8 +134,12 @@ class TicketConfig:
     city: str = ""
     date: str = ""
     date_index: int | None = None
+    date_indices: list[int] = field(default_factory=list)
     price: str = ""
     price_index: int | None = None
+    prices: list[str] = field(default_factory=list)
+    price_indices: list[int] = field(default_factory=list)
+    fallback_any_price: bool = False
     users: list[str] = field(default_factory=list)
     ticket_count: int | None = None
     if_commit_order: bool = True
@@ -172,19 +176,72 @@ class TicketConfig:
             return self.ticket_count
         return max(len(self.users), 1)
 
+    @property
+    def effective_date_indices(self) -> list[int]:
+        """合并首选 date_index 与备选 date_indices（去重保序）。"""
+        merged: list[int] = []
+        if self.date_index is not None:
+            merged.append(self.date_index)
+        for idx in self.date_indices:
+            if idx not in merged:
+                merged.append(idx)
+        return merged
+
+    @property
+    def effective_price_indices(self) -> list[int]:
+        """合并首选 price_index 与备选 price_indices（去重保序）。"""
+        merged: list[int] = []
+        if self.price_index is not None:
+            merged.append(self.price_index)
+        for idx in self.price_indices:
+            if idx not in merged:
+                merged.append(idx)
+        return merged
+
+    @property
+    def effective_prices(self) -> list[str]:
+        """合并首选 price 与备选 prices 文本（去重保序）。"""
+        merged: list[str] = []
+        if self.price.strip():
+            merged.append(self.price.strip())
+        for p in self.prices:
+            s = p.strip()
+            if s and s not in merged:
+                merged.append(s)
+        return merged
+
     def validate(self) -> None:
         """校验配置字段合法性，不合法时抛出带中文指引的 ValueError。"""
         if not self.package_name or not isinstance(self.package_name, str):
             raise ValueError("配置错误：package_name 必须为非空字符串（默认 cn.damai）。")
 
-        if not self.price.strip() and self.price_index is None:
-            raise ValueError("配置错误：price（票价文本，如 '看台680元'）与 price_index 至少须填写一项。")
+        if (
+            not self.price.strip()
+            and self.price_index is None
+            and not self.prices
+            and not self.price_indices
+            and not self.fallback_any_price
+        ):
+            raise ValueError("配置错误：price（票价文本，如 '看台680元'）与 price_index/prices/price_indices 至少须填写一项，或开启 fallback_any_price。")
 
-        if self.date_index is not None and (not isinstance(self.date_index, int) or self.date_index < 0):
+        if self.date_index is not None and (isinstance(self.date_index, bool) or not isinstance(self.date_index, int) or self.date_index < 0):
             raise ValueError("配置错误：date_index 必须为大于等于 0 的整数或 null。")
 
-        if self.price_index is not None and (not isinstance(self.price_index, int) or self.price_index < 0):
+        if not isinstance(self.date_indices, list) or any(
+            isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in self.date_indices
+        ):
+            raise ValueError("配置错误：date_indices 必须为大于等于 0 的整数列表。")
+
+        if self.price_index is not None and (isinstance(self.price_index, bool) or not isinstance(self.price_index, int) or self.price_index < 0):
             raise ValueError("配置错误：price_index 必须为大于等于 0 的整数或 null。")
+
+        if not isinstance(self.price_indices, list) or any(
+            isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in self.price_indices
+        ):
+            raise ValueError("配置错误：price_indices 必须为大于等于 0 的整数列表。")
+
+        if not isinstance(self.prices, list) or any(not isinstance(p, str) or not p.strip() for p in self.prices):
+            raise ValueError("配置错误：prices 必须为非空票档文案字符串列表。")
 
         if not isinstance(self.users, list) or any(not isinstance(u, str) or not u.strip() for u in self.users):
             raise ValueError("配置错误：users 必须为非空观演人姓名字符串列表，例如 [\"Attendee1\"]。")
@@ -256,8 +313,14 @@ class TicketConfig:
             city=str(raw.get("city") or "").strip(),
             date=str(raw.get("date") or "").strip(),
             date_index=raw.get("date_index"),
+            date_indices=raw.get("date_indices") if raw.get("date_indices") is not None else [],
             price=str(raw.get("price") or "").strip(),
             price_index=raw.get("price_index"),
+            prices=[str(p).strip() for p in (raw.get("prices") or []) if isinstance(p, str) and p.strip()]
+            if isinstance(raw.get("prices"), list) and all(isinstance(p, str) for p in raw.get("prices"))
+            else (raw.get("prices") if raw.get("prices") is not None else []),
+            price_indices=raw.get("price_indices") if raw.get("price_indices") is not None else [],
+            fallback_any_price=bool(raw.get("fallback_any_price", False)),
             users=[str(u).strip() for u in users_raw if isinstance(u, str) and u.strip()]
             if all(isinstance(u, str) for u in users_raw)
             else users_raw,

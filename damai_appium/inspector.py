@@ -15,7 +15,7 @@ from typing import Any
 
 from damai_appium.clock import ServerClock
 from damai_appium.config import DEFAULT_CONFIG_PATH, TicketConfig, load_config
-from damai_appium.device import connect_u2, is_package_installed, list_devices, resolve_adb_path
+from damai_appium.device import connect_u2, is_package_installed, list_devices, probe_device_network_risks, resolve_adb_path
 from damai_appium.matcher import (
     DEFAULT_PERFORM_CONTAINER_ID,
     DEFAULT_PRICE_CONTAINER_ID,
@@ -169,6 +169,9 @@ def run_env_check(config_path: str | Path | None = None) -> int:
 
     if not online_devices or not damai_installed_on_online:
         all_ok = False
+    elif online_devices:
+        for risk_msg in probe_device_network_risks(online_devices[0].serial):
+            print(f"      ⚠️  网络加速提醒：{risk_msg}")
 
     # 5. 大麦服务器对时（不阻塞总体通过，失败仅告警）
     try:

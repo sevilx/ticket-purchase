@@ -292,8 +292,8 @@ def get_selected_ticket_count(nodes: list[UiNode], unit_price: float | None = No
 
 
 def get_show_title(nodes: list[UiNode]) -> str:
-    """提取当前演出标题（兼容选票页 `tv_title` 与详情页 `info_v2_title_tv1`）。"""
-    for rid in ("cn.damai:id/tv_title", "cn.damai:id/info_v2_title_tv1"):
+    """提取当前演出标题（兼容选票页 `tv_title`、详情页 `info_v2_title_tv1` 及悬浮顶栏 `project_detail_title_bar_title`）。"""
+    for rid in ("cn.damai:id/tv_title", "cn.damai:id/info_v2_title_tv1", "cn.damai:id/project_detail_title_bar_title"):
         for n in nodes:
             if n.resource_id == rid and n.combined_text:
                 return n.combined_text
@@ -318,12 +318,13 @@ def is_sku_in_reserve_mode(nodes: list[UiNode]) -> bool:
 
     for n in app_nodes:
         is_confirm_btn = n.resource_id in ("cn.damai:id/btn_buy_view", "cn.damai:id/btn_buy") or (
-            n.text.strip() in ("确定", "立即购买", "去结算", "取消预约")
-            or n.content_desc.strip() in ("确定", "立即购买", "去结算", "取消预约")
+            n.text.strip() in ("确定", "立即购买", "去结算", "取消预约", "即将开抢")
+            or n.content_desc.strip() in ("确定", "立即购买", "去结算", "取消预约", "即将开抢")
         )
         if is_confirm_btn:
             btn_txt = f"{n.combined_text} {n.subtree_text}".strip()
-            if not n.enabled or any(kw in btn_txt for kw in ("预约", "缺货", "即将开抢")):
+            # 仅明确包含未开售预约文案时才判为预约态，避免开售后单档缺货按钮置灰/显示“缺货”误判退出选票页
+            if any(kw in btn_txt for kw in ("预约", "即将开抢", "开抢提醒")):
                 return True
 
     prices = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
@@ -684,7 +685,18 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
         return PageState.PAYMENT_PAGE
 
     # 2. 滑块或安全验证页面（不可绕过，需暂停人工处理）
-    captcha_markers = ("拖动滑块", "滑块验证", "安全验证", "请完成安全验证", "点击重试", "行为验证")
+    captcha_markers = (
+        "拖动滑块",
+        "滑块验证",
+        "安全验证",
+        "请完成安全验证",
+        "点击重试",
+        "行为验证",
+        "向右滑动",
+        "拖动下方滑块",
+        "验证通过",
+        "人机验证",
+    )
     if any(marker in all_texts for marker in captcha_markers):
         return PageState.CAPTCHA_OR_VERIFY
 
@@ -803,9 +815,21 @@ def extract_visible_texts(nodes: list[UiNode], limit: int = 25) -> list[str]:
 
 def fast_dump_hierarchy(driver: Any) -> str:
     """
-    优先使用 compressed=True, pretty=False 极速抓取界面 XML（真机实测 ~55ms）；
-    若驱动为不接受参数的 Mock 对象则自动降级为无参 dump_hierarchy()。
+    优先直调 jsonrpc.dumpWindowHierarchy(True, 50, http_timeout=2.0) 绕开 uiautomator2 的
+    1s×3 阻塞重试与 300s 超时黑洞；不兼容或失败时再降级至 driver.dump_hierarchy。
     """
+    rpc = getattr(driver, "jsonrpc", None)
+    rpc_dump = getattr(rpc, "dumpWindowHierarchy", None) if rpc is not None else None
+    if callable(rpc_dump):
+        try:
+            try:
+                xml = rpc_dump(True, 50, http_timeout=2.0)
+            except TypeError:
+                xml = rpc_dump(True, 50)
+            if isinstance(xml, str) and xml.strip():
+                return xml
+        except Exception:
+            pass
     try:
         return driver.dump_hierarchy(compressed=True, pretty=False) or ""
     except TypeError:

@@ -39,10 +39,10 @@ def play_payment_alert(enabled: bool = True) -> None:
 
 
 def play_captcha_alert(enabled: bool = True) -> None:
-    """播放安全验证/滑块提示音（双连高音急促提示，提醒立即手划）。"""
+    """播放安全验证/滑块提示音（4 声高亮急促双频提示，提醒立即手划）。"""
     if not enabled:
         return
-    _play_pattern(((1760, 160), (1760, 220)))
+    _play_pattern(((1760, 150), (2093, 150), (1760, 150), (2093, 240)))
 
 
 def play_seat_alert(enabled: bool = True) -> None:
