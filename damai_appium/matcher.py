@@ -28,9 +28,34 @@ AREA_KEYWORDS = ("看台", "内场", "VIP", "vip", "包厢", "亲子", "双人",
 OBSTRUCTED_VIEW_KEYWORDS = ("视线不佳", "视线不", "视野不佳", "视野不", "视野受限", "遮挡", "柱子", "控台")
 
 # 下单提交后的硬止损关键词：售罄立即停抢，限购/实名校验错误立即中止；漏选观演人拆出单独补救
-SUBMIT_HARD_STOP_SOLD_OUT_MARKERS = ("已售罄", "售罄", "库存不足", "余票不足", "当前票档已售罄")
+SUBMIT_HARD_STOP_SOLD_OUT_MARKERS = (
+    "已售罄",
+    "售罄",
+    "库存不足",
+    "余票不足",
+    "当前票档已售罄",
+    "手慢了，票票被抢光了",
+    "票票被抢光了",
+    "被抢光了",
+)
 SUBMIT_MISSING_VIEWER_MARKERS = ("请先选择观演人", "请选择观演人", "未选择观演人")
 SUBMIT_HARD_STOP_ERROR_MARKERS = ("限购", "超出限购", "实名认证")
+
+# DMThemeDialogV2 拥堵弹窗自动重提期间的加载文案（此时严禁重复点击）
+CONGESTION_LOADING_MARKERS = ("努力提交中", "正在提交", "提交中...")
+
+# 大麦 ONLY_BACK 强制退场弹窗按钮文案
+ONLY_BACK_BUTTON_TEXTS = ("返回重新选购", "重新选购")
+
+# 大麦官方候补购票入口控件与文案特征（仅作识别与提示，不自动代理下单）
+WAITLIST_RESOURCE_IDS = (
+    "cn.damai:id/btn_buy_waiting",
+    "cn.damai:id/btn_waiting_left1",
+    "cn.damai:id/btn_waiting_right1",
+    "cn.damai:id/btnbolck_waiting_right",
+)
+WAITLIST_MARKERS = ("候补购票", "去候补", "申请候补", "提交候补", "立即候补")
+WAITLIST_BLOCKED_MARKERS = ("不可候补", "已满", "已结束", "售罄", "无票", "暂不可")
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _FULL_DATE_RE = re.compile(r"(?:(\d{4})[-./年])?(\d{1,2})[-./月](\d{1,2})日?")
@@ -647,6 +672,44 @@ def is_attendee_picker_sheet(nodes: list[UiNode]) -> bool:
     )
 
 
+def is_congestion_dialog_loading(nodes: list[UiNode]) -> bool:
+    """
+    判断当前拥堵弹窗是否处于 `DMThemeDialogV2` 自动重提的加载态（如“努力提交中...”）。
+    处于加载态时禁止再次点击弹窗按钮或底层提交按钮，避免动画屏蔽或触发重复叠击。
+    """
+    if not nodes:
+        return False
+    all_texts = " | ".join(
+        n.combined_text for n in nodes if not _is_system_ui(n) and n.combined_text
+    )
+    if not all_texts:
+        return False
+    return any(marker in all_texts for marker in CONGESTION_LOADING_MARKERS)
+
+
+def is_sku_waitlist_available(nodes: list[UiNode]) -> UiNode | None:
+    """
+    识别选票页或详情页是否开放了大麦官方「候补购票」可用入口。
+    仅用于温和提示用户手动决定是否提交候补，绝不影响 `is_sku_unlocked_for_purchase()` 直购判定。
+    """
+    for n in nodes:
+        if _is_system_ui(n) or not n.enabled or n.bounds is None:
+            continue
+        merged = f"{n.combined_text} {n.subtree_text}".strip()
+        if n.resource_id in WAITLIST_RESOURCE_IDS:
+            if not any(bad in merged for bad in ("售罄", "无票", "暂不可", "不可候补", "已满", "已结束")):
+                return n
+            if any(marker in merged for marker in WAITLIST_MARKERS) and not any(
+                bad in merged for bad in ("不可候补", "已满", "已结束")
+            ):
+                return n
+        if any(marker in merged for marker in WAITLIST_MARKERS) and not any(
+            bad in merged for bad in WAITLIST_BLOCKED_MARKERS
+        ):
+            return n
+    return None
+
+
 def detect_page_state(nodes: list[UiNode]) -> PageState:
     """
     根据界面节点文本与资源 ID 判断当前处于大麦 App 的哪一阶段页面。
@@ -714,11 +777,15 @@ def detect_page_state(nodes: list[UiNode]) -> PageState:
     congestion_markers = (
         "前方拥堵",
         "当前排队人数过多",
+        "当前排队的人数太多啦",
+        "当前排队人数较多",
+        "排队的人数太多啦",
         "人数过多",
         "同一时间下单人数过多",
         "下单人数过多",
         "F-10012",
         "努力刷新",
+        "努力提交中",
         "系统繁忙",
         "网络开小差",
         "请稍后再试",

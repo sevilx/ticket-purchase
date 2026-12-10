@@ -50,3 +50,10 @@ def play_seat_alert(enabled: bool = True) -> None:
     if not enabled:
         return
     _play_pattern(((1318, 120), (1318, 120), (1760, 260)))
+
+
+def play_waitlist_alert(enabled: bool = True) -> None:
+    """播放官方候补购票入口提示音（柔和双音提醒用户在手机端决定是否提交候补）。"""
+    if not enabled:
+        return
+    _play_pattern(((1046, 140), (1318, 220)))

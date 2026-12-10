@@ -94,6 +94,9 @@
   // 回流监控最长持续分钟数（设为 0 表示无限监控，直到抢到或按 Ctrl+C 退出）
   "watch_max_minutes": 30.0,
 
+  // 是否启用三段式智能回流节奏（true=避开锁定无票期高频风控，重点盯防4.5~16分钟未付款释放窗；false=固定间隔）
+  "smart_watch_phases": true,
+
   // 轮询抢票按钮间隔（毫秒）
   "poll_interval_ms": 120,
 

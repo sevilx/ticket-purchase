@@ -38,12 +38,13 @@ Follow this guide whenever a user asks an AI agent (Antigravity, OpenAI Codex, C
 | `lead_time_ms` / `--lead-ms` | 定时开抢提前量(ms) | 默认 `80` 毫秒；未手传 `--lead-ms` 时会结合 MTOP RTT/2 与实测 ADB 单程延迟自动微调，手传 `--lead-ms` 则严格锁定；同时检测手机与服务器时钟差（`>150ms` 高亮预警） |
 | `blind_turbo` / `--blind-turbo` | 路线 B 盲打极速档 | `true`（推荐先演练或校准一次后开启）：选票页就绪后零中途抓树，按实时坐标执行智能张数差值原子多连击（`[票档 -> + × N -> 确定]`，攻略已带满目标张数和价位则单点直冲「确定」），并在开启 `--preset-users` 时支持确认页首帧抢跑提交 |
 | `preset_users` / `--preset-users` | 预选观演人直冲提交 | `true`：信任你已在大麦 App「抢票攻略」中预选好观演人，进确认订单页跳过找人与勾选直接点提交 |
-| `sku_standby` / `--sku-standby` / `--no-sku-standby` | 选票页零点守点热刷新 | 默认 `true`：停在选票页，在开抢前 `-300ms` 自动预切 Android 最近任务（`onPause`）、准点 `BACK` 瞬回触发 `NcovSkuActivity.onResume()` 热刷新并秒选多张原子连击；超时未解锁自动退回详情页兜底（加 `--no-sku-standby` 可关闭） |
+| `sku_standby` / `--sku-standby` / `--no-sku-standby` | 选票页零点守点热刷新 | 默认 **`false`（关闭）**，推荐停在详情页零点瞬击；手动开启后会在 `-300ms` 预切最近任务并在开抢点 `bring_to_front` 拉回触发 `onResume()`，超时自动退回详情页兜底 |
 | `sku_standby_fallback_ms` / `--standby-fallback-ms` | 守点超时回退详情页阈值(ms) | 默认 `600` 毫秒（范围 `150~5000`），仅当 `sku_standby=true` 时生效 |
 | `strict_price_verify` / `--strict-price` | 严格回读底部核价 | `false`（默认）：已知/校准票档后跳过底部 `tv_price` 回读，立省 `200~450ms`；填 `true` 恢复严格核价 |
 | `min_tap_interval_ms` / `blind_tap_interval_ms` / `--tap-ms` | 防风控最小连击间隔(ms) | 默认普通极速 `50ms`（加抖动 `50~85ms`）、盲打极速 `35ms`（加抖动 `35~65ms`）；可用 `--tap-ms` 自定义 |
-| `calibration_path` / `--calibration-file` | 离线预校准档案路径 | 默认 `damai_appium/.damai_calibration.json`（已 `.gitignore`，**绝不写入观演人姓名**） |
+| `calibration_path` / `--calibration-file` | 离线预校准档案路径 | 默认 `damai_appium/.damai_calibration.json`（已 `.gitignore`，带分辨率 `viewport` 校验且**绝不写入观演人姓名**） |
 | `watch_mode` / `--watch` | 余票/回流监控开关 | `true`：缺货时自动刷新等待回流放票；`false`：常规单次抢票 |
+| `smart_watch_phases` / `--fixed-watch` | 三段式智能回流节奏 | 默认 `true`（`0~45s` 首波期、`45s~4.5m` 低频防风控保活、`4.5~16m` 未付款回流高峰窗）；传 `--fixed-watch` 可切回固定间隔 |
 
 #### Option 1 — Pass CLI overrides directly（单次命令行传参，推荐，不污染仓库配置）
 ```bash
@@ -81,21 +82,25 @@ uv run damai-buy \
   "strict_price_verify": false,          // 默认跳过底部 tv_price 回读提速；设为 true 恢复严格核价
   "min_tap_interval_ms": 50,             // 默认极速模式最小点击间隔（ms）
   "blind_tap_interval_ms": 35,           // 盲打极速档最小点击间隔（ms）
-  "sku_standby": true,                   // 默认 true=在选票页守点倒计时到点原地刷新，超时自动退回详情页兜底
+  "sku_standby": false,                  // 默认 false=停在详情页零点瞬击（推荐）；设为 true 开启选票页守点热刷新
   "sku_standby_fallback_ms": 600,        // 选票页守点原地刷新超时回退详情页阈值（毫秒）
   "calibration_path": null,              // 预校准档案路径（null 使用默认本地忽略文件）
-  "congestion_retry_seconds": 20.0,      // 提交遭遇“前方拥堵”弹窗时持续突围秒数
+  "congestion_retry_seconds": 45.0,      // 提交遭遇“前方拥堵/努力提交中”时持续突围秒数（含疑似420本地锁窗自动冷却）
   "humanize_tap": true,                  // 按钮安全热区 ±5px 自然微偏移
-  "sound_alert": true,                   // 付款/滑块/选座声音提醒
+  "sound_alert": true,                   // 付款/滑块/选座/官方候补声音提醒
   "watch_mode": false,                   // 回流票监控模式开关
-  "watch_interval_sec": 2.0,             // 回流刷新间隔（秒）
-  "watch_max_minutes": 30.0              // 回流监控最长分钟数（0 表示不限时）
+  "watch_interval_sec": 2.0,             // 回流刷新基础间隔（秒）
+  "watch_max_minutes": 30.0,             // 回流监控最长分钟数（0 表示不限时）
+  "smart_watch_phases": true             // 三段式智能回流（重点盯防4.5~16分钟未付款释放窗）
 }
 ```
 
 ### B. Pre-Flight Diagnostics, Clock Sync & Offline Calibration
 Always run these before a live drop:
 ```bash
+# 0. Zero-ADB-injection read-only pre-flight audit (clock <=30ms, XQUIC/VPN, UI focus, multi-price check)
+uv run damai-assist
+
 # 1. Check bundled ADB, USB device (auto-prefers single USB device), Damai install, config, and MTOP clock
 uv run damai-check
 

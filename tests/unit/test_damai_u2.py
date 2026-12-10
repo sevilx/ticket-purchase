@@ -3905,9 +3905,9 @@ def test_probe_device_timing_and_auto_tune_lead_time_and_clock_drift_warn(monkey
     )
     res_auto = bot_auto.run()
     assert res_auto.status == RunStatus.REACHED_PAYMENT
-    # 20.0/2 + 8.0 + 40.0 = 58ms
-    assert captured_leads == [58]
-    assert res_auto.metrics.get("effective_lead_ms") == 58
+    # countdown 态下仅覆盖 ADB 单程延迟：max(10, min(35, round(8.0))) = 10ms
+    assert captured_leads == [10]
+    assert res_auto.metrics.get("effective_lead_ms") == 10
     assert res_auto.metrics.get("phone_clock_drift_ms") == 300.0
     assert res_auto.metrics.get("logcat_wakes", 0) >= 2
     assert any("时钟偏差" in s for s in res_auto.steps)
@@ -6833,7 +6833,7 @@ def test_adaptive_lead_time_130ms_blind_retry_confirm_xy_guard_and_network_risk_
     assert metrics_ready["phone_clock_drift_ms"] == -100.0
     assert any(">80ms" in s for s in steps_ready)
 
-    # 2. countdown 态：stage1(130ms) 无 started 时，不先抓树直接原地补击第2枪
+    # 2. countdown 态：stage1(70ms) 无 started 时，不先抓树直接原地补击第2枪
     class CountdownWatcher:
         running = True
 
@@ -6849,7 +6849,7 @@ def test_adaptive_lead_time_130ms_blind_retry_confirm_xy_guard_and_network_risk_
         def wait_for(self, _acts, kinds=(), timeout=0.0, since=None):
             self.wait_timeouts.append(timeout)
             if len(self.wait_timeouts) == 1:
-                return None  # 第1枪130ms未见started，触发直接补击
+                return None  # 第1枪70ms未见started，触发直接补击
             return ActivityEvent(mono_ts=1.2, package="cn.damai", activity="NcovSkuActivity", kind="displayed")
 
     countdown_detail_xml = detail_ready_xml.replace('text="立即购买"', 'text="即将开抢"')
@@ -6878,7 +6878,7 @@ def test_adaptive_lead_time_130ms_blind_retry_confirm_xy_guard_and_network_risk_
     bot_cd._just_triggered_schedule = True
     cd_metrics: dict[str, Any] = {}
     assert bot_cd._step_select_city_and_open_sku([], cd_metrics) is None
-    assert cw.wait_timeouts[0] == 0.13
+    assert cw.wait_timeouts[0] == 0.07
     assert drv_cd.clicks == [(774, 2473), (774, 2473)]
     assert cd_metrics.get("hot_buy_retry") is True
 

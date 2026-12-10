@@ -28,13 +28,14 @@ A pure-Python Android real-device ticket assistant for **Damai (`cn.damai`)**, b
 5. **Wrong-Show Guard, Auto-Search & Home-Page Misclick Protection (`--artist` / `--auto-search`)**:
    - Verifies the live show title against your target artist/keyword before picking tickets, stops safely if left on the Damai home/mine tab without `--auto-search` (preventing accidental taps on the home city selector), or searches automatically when `--auto-search` is enabled.
 6. **Congestion Breakout, Toast Backoff Retry & Checkout Guards**:
-   - Dismisses high-traffic `"crowded / try again"` and theme notice dialogs (`damai_theme_dialog_confirm_btn`, `"确认并知悉"`, `"继续尝试"`), and executes smart `350–500 ms` backoff submit retries when Damai shows transient Toast rate limits (e.g., `F-10012` / `"同一时间下单人数过多"`) while immediately stopping on sold-out or missing-attendee hard errors.
+   - Dismisses high-traffic `"crowded / try again"` and theme notice dialogs (`damai_theme_dialog_confirm_btn`, `"确认并知悉"`, `"继续尝试"`), pauses safely when `DMThemeDialogV2` enters `"努力提交中"` auto-resubmit loading state, escalates cooldown (`1.5–3.5 s`) on suspected client-side `420` `ApiLockHelper` lockouts, and executes smart `350–500 ms` backoff submit retries when Damai shows transient Toast rate limits (e.g., `F-10012`) while immediately stopping on sold-out or missing-attendee hard errors.
    - Prevents false payment detection on checkout pages listing `"支付宝支付 / 选择支付方式"` when a submit button is present, inspects row-level attendee `CheckBox` state (`find_attendee_checkbox_state`) to avoid unchecking pre-selected attendees, and stops immediately when switching into real `AlipayGphone` / WeChat payment screens.
 7. **Online Seat Selection Handoff**:
    - Alerts you when an online seat map appears and automatically resumes attendee selection and submission right after you confirm your seats.
-8. **Restock Watch Mode (`--watch`)**:
-   - Refreshes SKU availability with jittered intervals (`0.75x–1.25x`) and grabs dropped tickets as soon as stock returns.
-9. **USB Auto-Priority & Status-Bar Isolation**:
+8. **Smart Three-Phase Restock Watch (`--watch`) & Official Waitlist Alert**:
+   - Uses a three-phase cadence by default (`0–45s` fast initial, `45s–4.5m` low-frequency anti-risk keepalive, `4.5–16m` unpaid-order release peak; pass `--fixed-watch` to restore fixed intervals), detects official Damai **候补购票** entry points with gentle audio alerts, and prints actionable failure root-cause diagnostics in every report.
+9. **Zero-Injection Pre-Flight Audit (`damai-assist`) & USB Auto-Priority**:
+   - Runs a strict read-only pre-flight audit (`uv run damai-assist`, zero ADB touch/key injection) checking phone clock drift (`<=30 ms` target), proxy/VPN XQUIC risks, multi-window/accessibility conflicts, and single-tier pricing risks so high-demand drops can be run manually after unplugging USB.
    - Automatically prefers a single connected USB device even when wireless ADB debugging is also present, and ignores `com.android.systemui` status-bar notification text so alerts never hijack page state detection.
 
 ---
@@ -69,7 +70,10 @@ uv sync
 ## CLI Reference
 
 ```bash
-# 1. Full environment diagnostics (Python, bundled ADB, config, USB phone, Damai app, MTOP clock)
+# 1. Zero-injection read-only pre-flight audit (recommended before high-demand drops)
+uv run damai-assist
+
+# 2. Full environment diagnostics (Python, bundled ADB, config, USB phone, Damai app, MTOP clock)
 uv run damai-check
 
 # 2. Measure clock offset & recommended lead_time_ms against Damai MTOP
@@ -100,7 +104,8 @@ uv run damai-buy --watch --watch-interval 2.0 --watch-minutes 30
 | :--- | :--- | :--- |
 | `--blind-turbo` | Off | Route B: skips mid-SKU hierarchy dumps once the SKU sheet appears and fires smart-quantity atomic combo taps (`[tier -> + × N -> confirm]`, or single-tap `[confirm]` if strategy pre-filled) + first-frame checkout submit |
 | `--preset-users` | Off | Trusts attendees pre-selected in Damai's built-in **抢票攻略**, skipping attendee lookup/tapping on the order confirmation page |
-| `--sku-standby` / `--no-sku-standby` | On | Waits inside the SKU sheet; auto-switches to Android Recents `300 ms` before drop time (`onPause`) and presses Back at drop time to trigger `NcovSkuActivity.onResume()` hot refresh, falling back to the detail page automatically if reserve mode does not unlock (pass `--no-sku-standby` to disable) |
+| `--sku-standby` / `--no-sku-standby` | Off | Optional SKU-sheet standby mode (disabled by default; detail-page pre-lock is recommended). Auto-switches to Android Recents `300 ms` before drop (`onPause`) and returns via `bring_to_front` at drop time to trigger `onResume()`, falling back to the detail page if still locked |
+| `--fixed-watch` | Off | Disables three-phase smart restock pacing and polls at fixed `watch_interval_sec` |
 | `--standby-fallback-ms <N>` | `600` | Timeout (ms) before `--sku-standby` presses Back to fall back to the detail page |
 | `--strict-price` | Off | Re-enables bottom `tv_price` readback verification after tapping a tier (off by default when `price_index` / calibration is known, saving `200–450 ms`) |
 | `--tap-ms <N>` | `50` / `35` | Overrides minimum tap interval (ms) for both standard turbo (`50 ms`) and `--blind-turbo` (`35 ms`) |
@@ -152,7 +157,8 @@ This repository includes dedicated agent instructions in [AGENTS.md](AGENTS.md) 
   "sound_alert": true,
   "watch_mode": false,
   "watch_interval_sec": 2.0,
-  "watch_max_minutes": 30.0
+  "watch_max_minutes": 30.0,
+  "smart_watch_phases": true
 }
 ```
 
@@ -168,16 +174,17 @@ ticket-purchase/
 ├── QUICK_START.md             # 3-step quick start guide
 ├── pyproject.toml             # PEP 621 & uv project configuration
 ├── damai_appium/              # Android uiautomator2 Turbo Engine
+│   ├── assist.py              # Zero-ADB-injection read-only pre-flight audit (damai-assist)
 │   ├── clock.py               # Damai MTOP millisecond clock sync & precision spin wait
 │   ├── activity_watcher.py    # Zero-polling logcat (-b events/-b system) activity & first-frame watcher
-│   ├── calibration.py         # Offline index/coordinate pre-calibration store (0 ms OCR)
+│   ├── calibration.py         # Offline index/coordinate pre-calibration store with viewport binding (0 ms OCR)
 │   ├── vision.py              # Cropped offline RapidOCR recognition for hidden SKU cards
-│   ├── alert.py               # Non-blocking sound alerts (payment, captcha, seat map)
-│   ├── matcher.py             # Compressed XML parser, half-screen viewport guard & state machine
+│   ├── alert.py               # Non-blocking sound alerts (payment, captcha, seat map, waitlist)
+│   ├── matcher.py             # Compressed XML parser, loading/waitlist guards & state machine
 │   ├── device.py              # Bundled ADB discovery, AdbFastTapper (cmd input tap) & Android 17 guards
-│   ├── bot.py                 # Dual-route turbo engine, 0.18s fold recovery & watch mode
+│   ├── bot.py                 # Dual-route turbo engine, 420-lock cooldown, smart 3-phase watch & root-cause report
 │   ├── inspector.py           # Environment diagnostics & read-only hierarchy inspector
-│   ├── cli.py                 # Entrypoints: damai-check, damai-clock, damai-inspect, damai-calibrate, damai-buy
+│   ├── cli.py                 # Entrypoints: damai-assist, damai-check, damai-clock, damai-inspect, damai-calibrate, damai-buy
 │   ├── config.py              # JSONC parser & strict config validation
 │   ├── config.jsonc           # Default purchase configuration template
 │   └── app.md                 # Engine technical notes

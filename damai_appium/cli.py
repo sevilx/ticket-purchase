@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import TextIO
 
+from damai_appium.assist import format_assist_report, run_preflight_assist
 from damai_appium.bot import DamaiU2Bot
 from damai_appium.calibration import DEFAULT_CALIBRATION_PATH, run_calibrate
 from damai_appium.clock import ServerClock
@@ -237,6 +239,11 @@ def main_buy(argv: list[str] | None = None) -> int:
     parser.add_argument("--watch", action="store_true", help="开启余票/回流票持续监控模式")
     parser.add_argument("--watch-interval", type=float, help="回流监控基础刷新间隔（秒）", default=None)
     parser.add_argument("--watch-minutes", type=float, help="回流监控最长持续分钟数（0 表示不限时）", default=None)
+    parser.add_argument(
+        "--fixed-watch",
+        action="store_true",
+        help="关闭三段式智能回流节奏，恢复按固定 watch_interval 轮询（默认启用三段式智能回流）",
+    )
     parser.add_argument("--blind-turbo", action="store_true", help="开启路线B盲打极速档：页面就绪后按预校准坐标零中途抓树连击")
     parser.add_argument("--preset-users", action="store_true", help="信任大麦“抢票攻略”已预选观演人，进确认页跳过核对直击提交")
     parser.add_argument("--strict-price", action="store_true", help="强制恢复底部 tv_price 严格回读核价（默认跳过回读立省200~450ms）")
@@ -353,6 +360,8 @@ def main_buy(argv: list[str] | None = None) -> int:
             cfg.watch_interval_sec = args.watch_interval
         if args.watch_minutes is not None:
             cfg.watch_max_minutes = args.watch_minutes
+        if args.fixed_watch:
+            cfg.smart_watch_phases = False
         if args.blind_turbo:
             cfg.blind_turbo = True
         if args.preset_users:
@@ -403,6 +412,14 @@ def main_buy(argv: list[str] | None = None) -> int:
                 f"⏰ 定时开抢：{cfg.start_time} | 服务器校时={'开启' if cfg.sync_server_time else '关闭'} | "
                 f"提前量={cfg.lead_time_ms}ms"
             )
+        if (
+            len(cfg.effective_prices) <= 1
+            and len(cfg.effective_price_indices) <= 1
+            and not cfg.fallback_any_price
+        ):
+            print(
+                "💡 策略提示：当前仅设单一票档且未启用顺延；热门场次建议用 `--prices` 增加 1~2 个中档备选或加 `--fallback-any-price` 提高中签率。"
+            )
         bot = DamaiU2Bot(cfg)
         result = bot.run()
         return 0 if result.is_terminal_success else 1
@@ -425,3 +442,55 @@ def main_buy(argv: list[str] | None = None) -> int:
                 log_fp.close()
             except Exception:
                 pass
+
+
+def main_assist(argv: list[str] | None = None) -> int:
+    """零 ADB 注入纯人工赛前只读体检入口（不含语音倒计时）。"""
+    _ensure_utf8_stdio()
+    parser = argparse.ArgumentParser(
+        description="执行大麦零 ADB 注入赛前只读体检（校准对时、网络XQUIC、UI焦点与配置策略）"
+    )
+    parser.add_argument("--config", help="自定义 config.jsonc 路径", default=None)
+    parser.add_argument("--serial", help="指定 Android 设备序列号", default=None)
+    parser.add_argument("--artist", "--keyword", dest="keyword", help="覆盖检查的目标表演者/演出名称", default=None)
+    parser.add_argument("--city", help="覆盖检查的目标城市", default=None)
+    parser.add_argument("--date", help="覆盖检查的目标日期", default=None)
+    parser.add_argument("--price", help="覆盖检查的目标票档", default=None)
+    parser.add_argument("--prices", help="覆盖检查的备选票档列表（逗号分隔）", default=None)
+    parser.add_argument("--users", help="覆盖检查的观演人列表（逗号分隔）", default=None)
+    parser.add_argument("--no-ui-probe", action="store_true", help="跳过当前大麦页面层级只读核查")
+    parser.add_argument("--json", action="store_true", help="以 JSON 格式输出结构化体检结果")
+    args = parser.parse_args(argv)
+    try:
+        parsed_prices = (
+            [p.strip() for p in args.prices.replace("，", ",").split(",") if p.strip()]
+            if args.prices is not None
+            else None
+        )
+        parsed_users = (
+            [u.strip() for u in args.users.replace("，", ",").split(",") if u.strip()]
+            if args.users is not None
+            else None
+        )
+        report = run_preflight_assist(
+            config_path=args.config,
+            serial=args.serial,
+            keyword=args.keyword,
+            city=args.city,
+            date=args.date,
+            price=args.price,
+            prices=parsed_prices,
+            users=parsed_users,
+            probe_ui=not args.no_ui_probe,
+        )
+        if args.json:
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(format_assist_report(report))
+        return 1 if report.has_fail else 0
+    except KeyboardInterrupt:
+        print(INTERRUPT_EXIT_MSG)
+        return 130
+    except Exception as exc:
+        print(f"❌ 赛前体检异常：{exc}", file=sys.stderr)
+        return 1

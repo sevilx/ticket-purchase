@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from damai_appium.activity_watcher import ActivityWatcher
-from damai_appium.alert import play_captcha_alert, play_payment_alert, play_seat_alert
+from damai_appium.alert import play_captcha_alert, play_payment_alert, play_seat_alert, play_waitlist_alert
 from damai_appium.calibration import (
     DEFAULT_CALIBRATION_PATH,
     CalibrationProfile,
@@ -45,6 +45,7 @@ from damai_appium.device import (
 from damai_appium.matcher import (
     DEFAULT_PERFORM_CONTAINER_ID,
     DEFAULT_PRICE_CONTAINER_ID,
+    ONLY_BACK_BUTTON_TEXTS,
     SUBMIT_HARD_STOP_ERROR_MARKERS,
     SUBMIT_HARD_STOP_SOLD_OUT_MARKERS,
     SUBMIT_MISSING_VIEWER_MARKERS,
@@ -66,8 +67,10 @@ from damai_appium.matcher import (
     get_viewport_size,
     get_visible_tap_point,
     is_attendee_picker_sheet,
+    is_congestion_dialog_loading,
     is_sku_in_reserve_mode,
     is_sku_unlocked_for_purchase,
+    is_sku_waitlist_available,
     parse_hierarchy_xml,
 )
 from damai_appium.vision import (
@@ -232,6 +235,7 @@ class DamaiU2Bot:
         self._last_manual_pause_sec: float = 0.0
         self._alt_date_refreshed_this_round: bool = False
         self._last_screen_awake_mono: float = 0.0
+        self._waitlist_alerted_this_round: bool = False
 
     def _ensure_activity_watcher(self) -> Any | None:
         """在真机极速模式（或测试注入）下启动常驻 logcat 事件监听器，失败静默降级。"""
@@ -354,7 +358,12 @@ class DamaiU2Bot:
             self._in_memory_cal_path = cal_path
         if not store:
             return
-        initial_title = get_show_title(parse_hierarchy_xml(self._cached_initial_xml)) if self._cached_initial_xml else ""
+        initial_nodes = parse_hierarchy_xml(self._cached_initial_xml) if self._cached_initial_xml else []
+        initial_title = get_show_title(initial_nodes) if initial_nodes else ""
+        if initial_nodes and (self._last_viewport[0] <= 0 or self._last_viewport[1] <= 0):
+            init_vp = get_viewport_size(initial_nodes)
+            if init_vp[0] > 0 and init_vp[1] > 0:
+                self._last_viewport = init_vp
         matched = find_matching_profile(
             store,
             keyword=self.config.keyword,
@@ -365,6 +374,15 @@ class DamaiU2Bot:
         )
         if matched is None:
             return
+        cur_vp = self._last_viewport if (self._last_viewport[0] > 0 and self._last_viewport[1] > 0) else None
+        if cur_vp is not None and matched.viewport is not None and matched.viewport != cur_vp:
+            # 屏幕分辨率不一致时清空旧像素坐标，仅保留索引供安全重新定位
+            for xy_attr in ("buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy"):
+                setattr(matched, xy_attr, None)
+            self._record_step(
+                steps,
+                f"校准档案分辨率 {matched.viewport} 与当前设备 {cur_vp} 不符，已忽略旧坐标仅沿用索引",
+            )
         self._cal_profile = matched
         if self._resolved_date_index is None and matched.date_index is not None:
             self._resolved_date_index = matched.date_index
@@ -400,6 +418,7 @@ class DamaiU2Bot:
             confirm_xy=self._recorded_cal.get("confirm_xy"),
             user_xy=self._recorded_cal.get("user_xy"),
             submit_xy=self._recorded_cal.get("submit_xy"),
+            viewport=self._last_viewport if (self._last_viewport[0] > 0 and self._last_viewport[1] > 0) else None,
         )
         try:
             save_calibration_profile(profile, path=cal_path)
@@ -538,10 +557,13 @@ class DamaiU2Bot:
         text_contains: tuple[str, ...] = (),
         resource_ids: tuple[str, ...] = (),
         only_enabled: bool = True,
+        only_clickable: bool = False,
     ) -> UiNode | None:
         """按资源 ID、精确文本或包含文本查找首个可用节点。"""
         for n in nodes:
             if only_enabled and not n.enabled:
+                continue
+            if only_clickable and not n.clickable:
                 continue
             if n.bounds is None:
                 continue
@@ -551,6 +573,8 @@ class DamaiU2Bot:
             for n in nodes:
                 if only_enabled and not n.enabled:
                     continue
+                if only_clickable and not n.clickable:
+                    continue
                 if n.bounds is None:
                     continue
                 if n.text.strip() == t or n.content_desc.strip() == t:
@@ -558,6 +582,8 @@ class DamaiU2Bot:
         for sub in text_contains:
             for n in nodes:
                 if only_enabled and not n.enabled:
+                    continue
+                if only_clickable and not n.clickable:
                     continue
                 if n.bounds is None:
                     continue
@@ -574,13 +600,33 @@ class DamaiU2Bot:
         """
         检查并处理拥堵弹窗或购票须知弹窗，返回 True 表示已点击消除一次弹窗。
         """
+        if is_congestion_dialog_loading(nodes):
+            return False
         state = detect_page_state(nodes)
         if state == PageState.CONGESTION_DIALOG:
             btn = self._find_first_node(
                 nodes,
                 texts=("再试一次", "重试", "继续尝试", "刷新", "我知道了", "知道了", "确定"),
                 text_contains=("再试", "重试", "刷新", "知道了"),
+                only_clickable=True,
             )
+            if btn is None:
+                back_btn = self._find_first_node(
+                    nodes,
+                    texts=ONLY_BACK_BUTTON_TEXTS,
+                    text_contains=ONLY_BACK_BUTTON_TEXTS,
+                    only_clickable=True,
+                ) or self._find_first_node(nodes, texts=ONLY_BACK_BUTTON_TEXTS)
+                if back_btn is not None and self._click_node(back_btn):
+                    metrics["only_back_dismissed"] = int(metrics.get("only_back_dismissed", 0)) + 1
+                    self._record_step(steps, f"关闭退场弹窗：{back_btn.combined_text}")
+                    self._sleep(0.06 if self.config.turbo_mode else 0.2)
+                    return True
+                # 兼容父容器可点、子文本节点 clickable=False 的按钮，但仅限精确按钮文案（绝不命中“请稍后再试”等正文）
+                btn = self._find_first_node(
+                    nodes,
+                    texts=("再试一次", "重试", "继续尝试", "刷新", "我知道了", "知道了", "确定"),
+                )
             if btn is not None:
                 # 防止短时间内连续点击同一拥堵按钮时前次弹窗正在消失导致穿透误点底层首行观演人卡片
                 if (
@@ -639,7 +685,10 @@ class DamaiU2Bot:
             safe_texts = _NOTICE_SAFE_CLOSE_TEXTS + (("继续尝试",) if state == PageState.UNKNOWN else ())
             safe_btn = self._find_first_node(nodes, texts=safe_texts)
             if safe_btn is not None and self._click_node(safe_btn):
-                self._record_step(steps, f"关闭提示弹窗：{safe_btn.combined_text or safe_btn.resource_id}")
+                btn_label = safe_btn.combined_text or safe_btn.resource_id
+                if any(kw in btn_label for kw in ONLY_BACK_BUTTON_TEXTS):
+                    metrics["only_back_dismissed"] = int(metrics.get("only_back_dismissed", 0)) + 1
+                self._record_step(steps, f"关闭提示弹窗：{btn_label}")
                 self._sleep(0.1 if self.config.turbo_mode else 0.3)
                 return True
 
@@ -674,6 +723,8 @@ class DamaiU2Bot:
                         self._sleep(0.1 if self.config.turbo_mode else 0.3)
                         return True
                 elif self._click_node(confirm_btn):
+                    if any(kw in btn_txt for kw in ONLY_BACK_BUTTON_TEXTS):
+                        metrics["only_back_dismissed"] = int(metrics.get("only_back_dismissed", 0)) + 1
                     self._record_step(steps, f"关闭提示弹窗：{btn_txt or confirm_btn.resource_id}")
                     self._sleep(0.1 if self.config.turbo_mode else 0.3)
                     return True
@@ -1339,12 +1390,31 @@ class DamaiU2Bot:
                     if metrics is not None:
                         metrics["adb_rtt_ms"] = timing.min_rtt_ms
                         metrics["adb_oneway_ms"] = timing.oneway_ms
+                    phone_vs_server_ms: float | None = None
+                    if timing.phone_offset_vs_local_ms is not None and sync_res is not None:
+                        phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - sync_res.offset_ms, 1)
+                        if metrics is not None:
+                            metrics["phone_clock_drift_ms"] = phone_vs_server_ms
+
                     if not self.config.lead_time_explicit and sync_res is not None:
                         if self._prelocked_buy_status == "ready":
                             # 二开/按钮已可点击直进场：收敛提前量，避免早于 00.000 进场拉到开闸前旧缺货缓存
                             tuned = int(
                                 max(35, min(55, round(sync_res.min_rtt_ms / 2.0 + timing.oneway_ms + 10.0)))
                             )
+                        elif self._prelocked_buy_status == "countdown":
+                            # 倒计时按钮由大麦内部服务器时间归零解锁，仅提前 ADB 单程延迟，防止叠加 RTT/2 抢跑打空
+                            base_tuned = int(max(10, min(35, round(timing.oneway_ms))))
+                            tuned = base_tuned
+                            if phone_vs_server_ms is not None and phone_vs_server_ms < -50.0:
+                                # 兜底防极端慢手机时钟漂移：收敛提前量防首击落空
+                                tuned = int(max(0, round(base_tuned - abs(phone_vs_server_ms))))
+                                if metrics is not None:
+                                    metrics["phone_slow_lead_compensated_ms"] = round(base_tuned - tuned, 1)
+                                self._record_step(
+                                    step_list,
+                                    f"检测到手机时钟偏慢 {phone_vs_server_ms:+.1f}ms，已将提前量收敛为 {tuned}ms 防首击打空",
+                                )
                         else:
                             tuned = int(
                                 max(40, min(200, round(sync_res.min_rtt_ms / 2.0 + timing.oneway_ms + 40.0)))
@@ -1362,10 +1432,7 @@ class DamaiU2Bot:
                             step_list,
                             f"ADB单程 {timing.oneway_ms:.1f}ms（已手传 --lead-ms={effective_lead_ms}ms，保持设定不变）",
                         )
-                    if timing.phone_offset_vs_local_ms is not None and sync_res is not None:
-                        phone_vs_server_ms = round(timing.phone_offset_vs_local_ms - sync_res.offset_ms, 1)
-                        if metrics is not None:
-                            metrics["phone_clock_drift_ms"] = phone_vs_server_ms
+                    if phone_vs_server_ms is not None:
                         drift_msg = f"📱 手机与大麦服务器时钟偏差：{phone_vs_server_ms:+.1f}ms"
                         self._record_step(step_list, drift_msg)
                         if abs(phone_vs_server_ms) > 80.0:
@@ -1734,8 +1801,8 @@ class DamaiU2Bot:
             retried_hot_tap = False
             if watcher is not None:
                 waited_watcher = True
-                stage1_timeout = 0.13 if self._prelocked_buy_status == "countdown" else 0.18
-                # 第一段紧盯切页起点；若 130~180ms 内连 started 都没出现，直接无 dump 原地补第二枪
+                stage1_timeout = 0.07 if self._prelocked_buy_status == "countdown" else 0.18
+                # 第一段紧盯切页起点；若 70~180ms 内连 started 都没出现，直接无 dump 原地补第二枪
                 ev = watcher.wait_for(
                     ("NcovSkuActivity", "DmOrderActivity"),
                     kinds=("started", "resumed", "displayed"),
@@ -2429,19 +2496,17 @@ class DamaiU2Bot:
             or len(self.config.effective_date_indices) > 1
         )
         if all_unavail or (price_items_left and (self.config.price_index is not None or has_fallback_cfg)):
-            return (
-                RunResult(
-                    status=RunStatus.SOLD_OUT,
-                    message=(
-                        f"已尝试场次 {self.config.effective_date_indices or [cur_date_idx]} 及目标/备选票档，"
-                        "当前均处于缺货登记或售罄状态。"
-                    ),
-                    steps=steps,
-                    metrics=metrics,
+            res = RunResult(
+                status=RunStatus.SOLD_OUT,
+                message=(
+                    f"已尝试场次 {self.config.effective_date_indices or [cur_date_idx]} 及目标/备选票档，"
+                    "当前均处于缺货登记或售罄状态。"
                 ),
-                nodes,
-                False,
+                steps=steps,
+                metrics=metrics,
             )
+            self._maybe_attach_waitlist_hint(nodes, res, steps, metrics)
+            return res, nodes, False
         return None, nodes, False
 
     def _step_select_date_and_price(
@@ -2509,6 +2574,8 @@ class DamaiU2Bot:
             return show_err
         if show_title := get_show_title(nodes):
             self._recorded_cal["show_title"] = show_title
+        if is_sku_waitlist_available(nodes) is not None:
+            metrics["waitlist_available"] = True
 
         # 0.1 零点抢跑过早进入“预约想看/未开抢”SKU 页时，严禁盲打连击或死等确认页，立刻退回详情页重进
         if is_sku_in_reserve_mode(nodes):
@@ -2566,12 +2633,14 @@ class DamaiU2Bot:
                     and not has_fallback_options
                     and not can_fast_alt_refresh
                 ):
-                    return RunResult(
+                    res = RunResult(
                         status=RunStatus.SOLD_OUT,
                         message=f"指定的票档 price_index={explicit_price_idx} 不存在或当前显示为缺货登记。",
                         steps=steps,
                         metrics=metrics,
                     )
+                    self._maybe_attach_waitlist_hint(nodes, res, steps, metrics)
+                    return res
                 if explicit_price_idx is None:
                     self._resolved_price_index = None
                     eff_blind_price_idx = None
@@ -2930,6 +2999,28 @@ class DamaiU2Bot:
                 print(f"  [{log_prefix}] index={idx_k} -> '{ocr_txt}'", flush=True)
         return img, ocr_map, matched
 
+    def _maybe_attach_waitlist_hint(
+        self,
+        nodes: list[UiNode],
+        result: RunResult,
+        steps: list[str],
+        metrics: dict[str, Any],
+    ) -> None:
+        """当本轮缺货且页面开放大麦官方「候补购票」入口时，附加温和提示并单轮去重响铃。"""
+        if result.status != RunStatus.SOLD_OUT:
+            return
+        waitlist_node = is_sku_waitlist_available(nodes)
+        if waitlist_node is None and not metrics.get("waitlist_available"):
+            return
+        metrics["waitlist_available"] = True
+        hint = "检测到本场已开放大麦官方【候补购票】入口，可在手机上立即点击候补。"
+        if hint not in result.message:
+            result.message = f"{result.message.rstrip()} {hint}"
+        if not self._waitlist_alerted_this_round:
+            self._waitlist_alerted_this_round = True
+            play_waitlist_alert(self.config.sound_alert)
+            self._record_step(steps, hint)
+
     def _select_price_with_verification(
         self,
         nodes: list[UiNode],
@@ -3039,15 +3130,14 @@ class DamaiU2Bot:
             all_items = get_container_clickable_items(nodes, DEFAULT_PRICE_CONTAINER_ID)
             available_items = [n for n in all_items if not n.is_unavailable]
             if not available_items:
-                return (
-                    RunResult(
-                        status=RunStatus.SOLD_OUT,
-                        message=f"全部 {len(all_items)} 个票档均处于缺货登记/售罄状态，暂无可购票档。",
-                        steps=steps,
-                        metrics=metrics,
-                    ),
-                    nodes,
+                res = RunResult(
+                    status=RunStatus.SOLD_OUT,
+                    message=f"全部 {len(all_items)} 个票档均处于缺货登记/售罄状态，暂无可购票档。",
+                    steps=steps,
+                    metrics=metrics,
                 )
+                self._maybe_attach_waitlist_hint(nodes, res, steps, metrics)
+                return res, nodes
 
             prev_price = get_selected_bottom_price(nodes)
             if date_just_switched and reusable_screenshot is None:
@@ -3114,18 +3204,17 @@ class DamaiU2Bot:
                     probed_prices.append(tag)
                     print(f"  [试探票档] {tag}", flush=True)
 
-            return (
-                RunResult(
-                    status=RunStatus.SOLD_OUT,
-                    message=(
-                        f"已自动跳过缺货档并探测其余 {len(available_items)} 个有票档位"
-                        f"（{', '.join(probed_prices)}），均不等于目标 ¥{target_amount:g}，目标票档可能已缺货。"
-                    ),
-                    steps=steps,
-                    metrics=metrics,
+            res = RunResult(
+                status=RunStatus.SOLD_OUT,
+                message=(
+                    f"已自动跳过缺货档并探测其余 {len(available_items)} 个有票档位"
+                    f"（{', '.join(probed_prices)}），均不等于目标 ¥{target_amount:g}，目标票档可能已缺货。"
                 ),
-                latest_nodes,
+                steps=steps,
+                metrics=metrics,
             )
+            self._maybe_attach_waitlist_hint(latest_nodes, res, steps, metrics)
+            return res, latest_nodes
 
         return (
             RunResult(
@@ -3615,10 +3704,14 @@ class DamaiU2Bot:
         next_retry_wait_sec = self._next_confirm_retry_wait_sec(0.0)
         last_deep_rescue_mono = -1e9
         fast_reject_streak = 0
+        fast_reject_cooldown_rounds = 0
         zero_dump_user_checked = False
+        zero_dump_fast_verified = not zero_dump_done
+        seen_confirm_or_dialog = not zero_dump_done
+        left_confirm_streak = 0
 
         def _guard_with_pause_sync(cur_nodes: list[UiNode]) -> PageState:
-            nonlocal pay_deadline, last_submit_mono, fast_reject_streak
+            nonlocal pay_deadline, last_submit_mono, fast_reject_streak, fast_reject_cooldown_rounds
             prev_pause = self._last_manual_pause_sec
             st = self._guard_manual_intervention(cur_nodes, steps, metrics)
             delta_pause = self._last_manual_pause_sec - prev_pause
@@ -3627,6 +3720,7 @@ class DamaiU2Bot:
                 pay_deadline += delta_pause
                 last_submit_mono = self._mono()
                 fast_reject_streak = 0
+                fast_reject_cooldown_rounds = 0
             return st
 
         while self._time() < pay_deadline:
@@ -3663,19 +3757,65 @@ class DamaiU2Bot:
                     metrics=metrics,
                 )
 
-            # 若出现拥堵或提示弹窗，立即消除并尝试再次重击提交订单（兼顾防熔断冷却与原子防掉勾补选）
+            if state in (PageState.SKU_SELECT_PAGE, PageState.DETAIL_PAGE):
+                left_confirm_streak += 1
+                if seen_confirm_or_dialog or metrics.get("only_back_dismissed", 0) > 0 or left_confirm_streak >= 2:
+                    self._cached_initial_xml = self._last_xml
+                    metrics["returned_from_confirm"] = True
+                    metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    self._record_step(
+                        steps,
+                        f"[退场止损] 已从确认页退回 {state.value}，立即结束本轮以便切档或回流复刷",
+                    )
+                    return RunResult(
+                        status=RunStatus.SOLD_OUT,
+                        message=f"确认页已退回 {state.value}（当前票档可能已售罄），已立即结束本轮。",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+                continue
+            left_confirm_streak = 0
+
+            if is_congestion_dialog_loading(nodes):
+                seen_confirm_or_dialog = True
+                zero_dump_fast_verified = True
+                metrics["dialog_loading_waits"] = int(metrics.get("dialog_loading_waits", 0)) + 1
+                last_submit_mono = self._mono()
+                continue
+
+            # 若出现拥堵或提示弹窗，立即消除并尝试再次重击提交订单（兼顾防熔断/疑似420锁窗冷却与原子防掉勾补选）
             pre_dismiss_gap = self._mono() - last_submit_mono
             if self._dismiss_congestion_or_notice(nodes, steps, metrics):
+                seen_confirm_or_dialog = True
+                zero_dump_fast_verified = True
                 if pre_dismiss_gap < 0.20:
                     fast_reject_streak += 1
                 else:
                     fast_reject_streak = 0
                 if fast_reject_streak >= 2:
-                    self._sleep(0.25)
+                    fast_reject_cooldown_rounds += 1
                     metrics["fast_reject_cooldowns"] = int(metrics.get("fast_reject_cooldowns", 0)) + 1
                     fast_reject_streak = 0
+                    if fast_reject_cooldown_rounds == 1:
+                        self._sleep(0.25)
+                    else:
+                        # 连续多轮瞬时拒回极可能已命中端侧 ApiLockHelper 420 本地锁窗（默认10s），强制拉长退避
+                        metrics["suspected_420_locks"] = int(metrics.get("suspected_420_locks", 0)) + 1
+                        base_cool = min(3.5, 1.5 + 0.5 * (fast_reject_cooldown_rounds - 2))
+                        jitter = self._rng.uniform(0.0, 0.4) if self.config.humanize_tap else 0.0
+                        cool_sec = round(base_cool + jitter, 2)
+                        self._record_step(
+                            steps,
+                            f"[疑似420本地锁窗保护] 连续瞬时拒回，退避 {cool_sec:.2f}s 等待端侧冷却解除",
+                        )
+                        self._sleep(cool_sec)
 
                 after_nodes = self._dump_nodes()
+                if is_congestion_dialog_loading(after_nodes):
+                    metrics["dialog_v2_auto_submits"] = int(metrics.get("dialog_v2_auto_submits", 0)) + 1
+                    last_submit_mono = self._mono()
+                    self._record_step(steps, "[拥堵弹窗自动重提] 检测到“努力提交中”，静待回调免二次叠击")
+                    continue
                 after_state = _guard_with_pause_sync(after_nodes)
                 if after_state == PageState.PAYMENT_PAGE:
                     play_payment_alert(self.config.sound_alert)
@@ -3684,6 +3824,20 @@ class DamaiU2Bot:
                     return RunResult(
                         status=RunStatus.REACHED_PAYMENT,
                         message="🎉 拥堵突围成功，订单已进入付款收银台！请立即在手机上手动完成支付。",
+                        steps=steps,
+                        metrics=metrics,
+                    )
+                if after_state in (PageState.SKU_SELECT_PAGE, PageState.DETAIL_PAGE):
+                    self._cached_initial_xml = self._last_xml
+                    metrics["returned_from_confirm"] = True
+                    metrics["order_ms"] = round((self._mono() - t_start) * 1000.0, 1)
+                    self._record_step(
+                        steps,
+                        f"[退场止损] 已从确认页退回 {after_state.value}，立即结束本轮以便切档或回流复刷",
+                    )
+                    return RunResult(
+                        status=RunStatus.SOLD_OUT,
+                        message=f"确认页弹窗已退回 {after_state.value}（当前票档可能已售罄），已立即结束本轮。",
                         steps=steps,
                         metrics=metrics,
                     )
@@ -3735,6 +3889,8 @@ class DamaiU2Bot:
 
             # 若未弹出弹窗（大麦纯 Toast 限流如 F-10012）仍停留在确认页：先查售罄 -> 补救漏选观演人 -> 查硬错误 -> 智能退避补击
             if state == PageState.ORDER_CONFIRM_PAGE:
+                seen_confirm_or_dialog = True
+                left_confirm_streak = 0
                 fast_reject_streak = 0
                 page_texts = " | ".join(
                     n.combined_text for n in nodes if n.package != "com.android.systemui" and n.combined_text
@@ -3805,6 +3961,7 @@ class DamaiU2Bot:
                         nodes, steps, metrics, submit_xy=sub_xy
                     )
                     if patched_submitted:
+                        zero_dump_fast_verified = True
                         last_submit_mono = self._mono()
                         next_retry_wait_sec = self._next_confirm_retry_wait_sec(last_submit_mono - confirm_loop_start)
                         continue
@@ -3827,6 +3984,7 @@ class DamaiU2Bot:
                         nodes, steps, metrics, submit_xy=sub_xy
                     )
                     if patched_submitted:
+                        zero_dump_fast_verified = True
                         last_submit_mono = self._mono()
                         next_retry_wait_sec = self._next_confirm_retry_wait_sec(last_submit_mono - confirm_loop_start)
                         continue
@@ -3834,6 +3992,25 @@ class DamaiU2Bot:
                         last_submit_mono = self._mono()
                         next_retry_wait_sec = self._next_confirm_retry_wait_sec(last_submit_mono - confirm_loop_start)
                         continue
+
+                # 0-dump 盲击若早于 buildOrder 渲染提交按钮而打空，待按钮就绪满 140ms 后免退避立即补击首单
+                if not zero_dump_fast_verified:
+                    now_mono = self._mono()
+                    if (now_mono - last_submit_mono) >= 0.14:
+                        retry_submit = self._find_submit_button(nodes)
+                        if retry_submit is not None:
+                            self._click_node(retry_submit)
+                            zero_dump_fast_verified = True
+                            last_submit_mono = self._mono()
+                            next_retry_wait_sec = self._next_confirm_retry_wait_sec(
+                                last_submit_mono - confirm_loop_start
+                            )
+                            metrics["zero_dump_followup_submit"] = True
+                            self._record_step(
+                                steps,
+                                f"[0-dump首帧补击] 确认页按钮就绪，立即补击提交：{retry_submit.combined_text}",
+                            )
+                            continue
 
                 now_mono = self._mono()
                 if (now_mono - last_submit_mono) >= next_retry_wait_sec:
@@ -3875,8 +4052,58 @@ class DamaiU2Bot:
             metrics=metrics,
         )
 
+    def _diagnose_run_result(self, result: RunResult) -> list[str]:
+        """根据单轮结果与耗时埋点提炼简明中文失败归因，便于快速定位调优方向。"""
+        if result.is_terminal_success:
+            return []
+        m = result.metrics
+        reasons: list[str] = []
+
+        drift = m.get("phone_clock_drift_ms")
+        if (
+            isinstance(drift, (int, float))
+            and drift < -50.0
+            and (m.get("hot_buy_retry") or (result.status == RunStatus.SOLD_OUT and float(m.get("exec_ms", 9999)) < 1500.0))
+        ):
+            reasons.append(f"手机时钟偏慢 {drift:+.1f}ms，开抢前建议重新对时至 ±30ms 内防首击落空或拉到开闸前缓存")
+
+        if m.get("suspected_420_locks", 0) > 0 or m.get("fast_reject_cooldowns", 0) >= 2:
+            reasons.append("提交疑似触发端侧 MTOP 420 本地冷却锁窗（默认约 10s），已自动放缓间隔；建议配合 5~16 分钟回流窗再抢")
+
+        if m.get("captcha_pauses", 0) > 0:
+            reasons.append("已触发平台滑块/安全验证；高热度场次建议先跑 `uv run damai-assist` 体检后拔线关闭 USB 调试纯手动购票")
+
+        if m.get("waitlist_available"):
+            reasons.append("检测到本场已开放大麦官方【候补购票】入口，可在手机端直接点候补锁单")
+
+        has_multi_price = (
+            len(self.config.effective_prices) > 1
+            or len(self.config.effective_price_indices) > 1
+            or self.config.fallback_any_price
+        )
+        if m.get("returned_from_confirm"):
+            if not has_multi_price:
+                reasons.append(
+                    "提交后被大麦弹窗退回选票页/详情页，当前所选票档可能已售罄；建议搭配 `--prices` 顺延中档或 `--fallback-any-price`"
+                )
+            else:
+                reasons.append("提交后被大麦弹窗退回选票页/详情页，已立即结束本轮以便切档或进入回流复刷")
+        elif result.status == RunStatus.SOLD_OUT and not has_multi_price:
+            reasons.append("当前仅设单票档无顺延，建议用 `--prices` 补充 1~2 个中档备选或加 `--fallback-any-price`")
+
+        if (
+            result.status == RunStatus.FAILED
+            and "order_ms" not in m
+            and m.get("congestion_hits", 0) >= 2
+            and not m.get("returned_from_confirm")
+            and not m.get("only_back_dismissed")
+        ):
+            reasons.append("已在确认页遭遇长时间拥堵，回流时段可加 `--stay-on-confirm` 坚守确认页蹲守")
+
+        return reasons
+
     def _print_performance_report(self, result: RunResult) -> None:
-        """打印毫秒级耗时剖析战报。"""
+        """打印毫秒级耗时剖析战报与失败归因摘要。"""
         m = result.metrics
         parts = [f"总耗时 {result.elapsed_seconds:.2f}s"]
         if "exec_ms" in m:
@@ -3915,17 +4142,25 @@ class DamaiU2Bot:
             parts.append(f"下单突围 {m['order_ms']}ms")
         if m.get("congestion_hits", 0) > 0:
             parts.append(f"拥堵突围 {m['congestion_hits']}次")
+        if m.get("dialog_v2_auto_submits", 0) > 0:
+            parts.append(f"弹窗自动重提 {m['dialog_v2_auto_submits']}次")
+        if m.get("suspected_420_locks", 0) > 0:
+            parts.append(f"疑似420锁窗 {m['suspected_420_locks']}次")
         if m.get("toast_submit_retries", 0) > 0:
             parts.append(f"Toast补击 {m['toast_submit_retries']}次")
         if m.get("sku_recoveries", 0) > 0:
             parts.append(f"瞬补 {m['sku_recoveries']}次")
         if m.get("seat_manual_handoff"):
             parts.append("含选座接管")
+        if m.get("waitlist_available"):
+            parts.append("发现官方候补")
         if "watch_rounds" in m:
             parts.append(f"回流监控第{m['watch_rounds']}轮")
         if "resolved_price_index" in m:
             parts.append(f"命中票档index={m['resolved_price_index']}")
         print("  [性能战报] " + " | ".join(parts), flush=True)
+        for reason in self._diagnose_run_result(result):
+            print(f"  [失败归因] {reason}", flush=True)
 
     def _refresh_for_restock(self) -> None:
         """
@@ -3985,18 +4220,63 @@ class DamaiU2Bot:
         except Exception:
             pass
 
+    def _compute_watch_delay(
+        self,
+        *,
+        elapsed_since_drop: float,
+        res: RunResult,
+        fast_soldout_retries: int,
+    ) -> tuple[float, str, bool]:
+        """
+        计算三段式智能回流监控下一次刷新的冷却秒数、阶段标签与是否计入首波防旧缓存复刷。
+        """
+        jitter_wide = self._rng.uniform(0.75, 1.25)
+        jitter_tight = self._rng.uniform(0.80, 1.20)
+
+        # 1. 风控/疑似 420 本地锁窗保护优先级最高
+        if res.metrics.get("captcha_pauses", 0) > 0 or res.metrics.get("suspected_420_locks", 0) > 0:
+            base = max(self.config.watch_interval_sec * 2.5, 6.0)
+            return round(base * jitter_tight, 2), "风控/420冷却期", False
+
+        # 2. 确认页坚守模式沿用用户配置的基础间隔
+        if self.config.stay_on_confirm:
+            return round(self.config.watch_interval_sec * jitter_wide, 2), "确认页坚守", False
+
+        # 3. 黄金首波快补：10s内异常FAILED快速重入；3s内首枪SOLD_OUT极速复刷（最多3次）
+        if elapsed_since_drop < 10.0 and res.status == RunStatus.FAILED:
+            return 0.2, "首波快补期", False
+        if elapsed_since_drop < 3.0 and res.status == RunStatus.SOLD_OUT and fast_soldout_retries < 3:
+            return round(self._rng.uniform(0.25, 0.35), 2), "开闸防旧缓存复刷", True
+
+        # 4. 显式关闭智能分段时回退固定基础间隔
+        if not self.config.smart_watch_phases:
+            return round(self.config.watch_interval_sec * jitter_wide, 2), "固定间隔监控", False
+
+        # 5. 三段式智能回流节奏：避开锁定无票期高频消耗，聚焦 4.5~16 分钟未付款释放窗
+        if elapsed_since_drop < 45.0:
+            return round(self.config.watch_interval_sec * jitter_wide, 2), "首波余票期(0~45s)", False
+        if elapsed_since_drop < 270.0:
+            base = min(10.0, max(self.config.watch_interval_sec * 3.0, 6.0))
+            return round(base * jitter_tight, 2), "低频保活期(45s~4.5m)", False
+        if elapsed_since_drop <= 960.0:
+            base = max(1.8, min(self.config.watch_interval_sec * 1.25, 3.0))
+            return round(base * jitter_wide, 2), "未付款回流高峰窗(4.5~16m)", False
+        base = max(self.config.watch_interval_sec * 2.5, 5.0)
+        return round(base * jitter_tight, 2), "长尾低频蹲守(>16m)", False
+
     def watch_and_buy(self) -> RunResult:
         """
         余票 / 回流票持续监控模式：
-        按带随机防风控抖动的间隔温和刷新库存，一旦目标票档放票瞬间下单直冲付款页。
+        默认启用三段式智能回流节奏（重点盯防 4.5~16 分钟未付款释放窗），一旦目标票档放票瞬间下单直冲付款页。
         """
         watch_start = self._time()
         max_sec = self.config.watch_max_minutes * 60.0 if self.config.watch_max_minutes > 0 else None
         rounds = 0
         fast_soldout_retries = 0
 
+        phase_note = "三段式智能回流" if self.config.smart_watch_phases else "固定间隔"
         print(
-            f"\n👀 已开启余票/回流票监控模式（基础间隔 {self.config.watch_interval_sec:g}s | "
+            f"\n👀 已开启余票/回流票监控模式（{phase_note} | 基础间隔 {self.config.watch_interval_sec:g}s | "
             f"最长时长 {'不限时' if max_sec is None else f'{self.config.watch_max_minutes:g}分钟'}，"
             "按 Ctrl+C 随时安全退出）",
             flush=True,
@@ -4035,19 +4315,13 @@ class DamaiU2Bot:
                     )
 
                 self._refresh_for_restock()
-                # 开抢后黄金窗口（非确认页坚守）：10s内异常FAILED压缩至0.2s；3s内首枪SOLD_OUT极速复刷0.25~0.35s（上限3次）
-                if not self.config.stay_on_confirm and elapsed_since_drop < 10.0 and res.status == RunStatus.FAILED:
-                    delay = 0.2
-                elif (
-                    not self.config.stay_on_confirm
-                    and elapsed_since_drop < 3.0
-                    and res.status == RunStatus.SOLD_OUT
-                    and fast_soldout_retries < 3
-                ):
+                delay, phase_label, inc_fast_soldout = self._compute_watch_delay(
+                    elapsed_since_drop=elapsed_since_drop,
+                    res=res,
+                    fast_soldout_retries=fast_soldout_retries,
+                )
+                if inc_fast_soldout:
                     fast_soldout_retries += 1
-                    delay = round(self._rng.uniform(0.25, 0.35), 2)
-                else:
-                    delay = round(self.config.watch_interval_sec * self._rng.uniform(0.75, 1.25), 2)
                 if self.config.stay_on_confirm:
                     print(
                         f"[确认页坚守 #{rounds} | 已坚守 {elapsed_watch:.1f}s] "
@@ -4057,7 +4331,7 @@ class DamaiU2Bot:
                 else:
                     short_reason = (res.message or "暂无可购余票").splitlines()[0][:64]
                     print(
-                        f"[回流监控 #{rounds} | 已监控 {elapsed_watch:.1f}s] "
+                        f"[回流监控 #{rounds} | {phase_label} | 已监控 {elapsed_watch:.1f}s] "
                         f"暂未放票（{res.status.value}：{short_reason}），{delay:.2f}s 后再次刷新...（按 Ctrl+C 随时安全退出）",
                         flush=True,
                     )
@@ -4086,6 +4360,7 @@ class DamaiU2Bot:
         self._last_congestion_btn_xy = None
         self._last_manual_pause_sec = 0.0
         self._alt_date_refreshed_this_round = False
+        self._waitlist_alerted_this_round = False
         exec_start: float | None = None
         try:
             drv = self._ensure_driver()

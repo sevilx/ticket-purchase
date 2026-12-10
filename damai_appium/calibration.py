@@ -71,12 +71,13 @@ class CalibrationProfile:
     confirm_xy: tuple[int, int] | None = None
     user_xy: tuple[int, int] | None = None
     submit_xy: tuple[int, int] | None = None
+    viewport: tuple[int, int] | None = None
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可安全写入 JSON 的字典。"""
         data = asdict(self)
-        for key in ("buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy"):
+        for key in ("buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy", "viewport"):
             if data[key] is not None:
                 data[key] = [int(data[key][0]), int(data[key][1])]
         return data
@@ -84,6 +85,8 @@ class CalibrationProfile:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CalibrationProfile":
         """从 JSON 字典反序列化 CalibrationProfile，兼容缺失字段。"""
+        vp_raw = _normalize_xy(data.get("viewport"))
+        vp = vp_raw if (vp_raw is not None and vp_raw[0] > 0 and vp_raw[1] > 0) else None
         return cls(
             show_key=str(data.get("show_key") or "").strip(),
             show_title=str(data.get("show_title") or "").strip(),
@@ -99,6 +102,7 @@ class CalibrationProfile:
             confirm_xy=_normalize_xy(data.get("confirm_xy")),
             user_xy=_normalize_xy(data.get("user_xy")),
             submit_xy=_normalize_xy(data.get("submit_xy")),
+            viewport=vp,
             updated_at=str(data.get("updated_at") or "").strip(),
         )
 
@@ -140,7 +144,7 @@ def merge_calibration_profile(
     existing: CalibrationProfile | None,
     incoming: CalibrationProfile,
 ) -> CalibrationProfile:
-    """增量合并两份档案：仅用 incoming 中非空字段更新 existing，支持分页面多次校准叠加。"""
+    """增量合并两份档案：仅用 incoming 中非空字段更新 existing；若屏幕分辨率变更则丢弃旧分辨率坐标。"""
     if existing is None:
         return CalibrationProfile.from_dict(incoming.to_dict())
 
@@ -150,10 +154,30 @@ def merge_calibration_profile(
         val = getattr(incoming, attr)
         if val:
             setattr(merged, attr, val)
-    for attr in ("date_index", "price_index", "buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy"):
+
+    xy_attrs = ("buy_xy", "date_xy", "price_xy", "plus_xy", "confirm_xy", "user_xy", "submit_xy")
+    vp_changed = bool(
+        existing.viewport is not None
+        and incoming.viewport is not None
+        and existing.viewport != incoming.viewport
+    )
+    if vp_changed:
+        # 更换不同分辨率设备时，严禁保留旧设备的像素坐标，仅沿用或更新索引与新分辨率坐标
+        for attr in ("date_index", "price_index"):
+            val = getattr(incoming, attr)
+            if val is not None:
+                setattr(merged, attr, val)
+        for attr in xy_attrs:
+            setattr(merged, attr, getattr(incoming, attr))
+        merged.viewport = incoming.viewport
+        return merged
+
+    for attr in ("date_index", "price_index", *xy_attrs):
         val = getattr(incoming, attr)
         if val is not None:
             setattr(merged, attr, val)
+    if incoming.viewport is not None:
+        merged.viewport = incoming.viewport
     return merged
 
 
@@ -177,15 +201,19 @@ def find_latest_valid_submit_xy(
 ) -> tuple[tuple[int, int], str] | None:
     """
     从全库校准档案中筛选最近一次有效的确认页提交坐标 `submit_xy`（同机同布局可跨演出安全复用）。
-    按 `updated_at` 降序（同时间戳按逆序优先取最新录入）检索，并做分辨率右下角热区校验。
+    按 `updated_at` 降序（同时间戳按逆序优先取最新录入）检索，并校验分辨率一致性与右下角热区；
+    兼容历史无 `viewport` 字段的旧档案。
     """
     if not store:
         return None
-    candidates = [
-        (prof.updated_at or "", idx, prof)
-        for idx, prof in enumerate(store.values())
-        if is_valid_submit_xy(prof.submit_xy, viewport)
-    ]
+    has_valid_vp = viewport is not None and viewport[0] > 0 and viewport[1] > 0
+    candidates = []
+    for idx, prof in enumerate(store.values()):
+        if not is_valid_submit_xy(prof.submit_xy, viewport):
+            continue
+        if has_valid_vp and prof.viewport is not None and prof.viewport != viewport:
+            continue
+        candidates.append((prof.updated_at or "", idx, prof))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -362,6 +390,7 @@ def run_calibrate(
     nodes = parse_hierarchy_xml(xml_str)
     state = detect_page_state(nodes)
     title = get_show_title(nodes)
+    vp = get_viewport_size(nodes)
 
     show_key = make_show_key(keyword=eff_keyword, city=eff_city, show_title=title)
     profile = CalibrationProfile(
@@ -370,6 +399,7 @@ def run_calibrate(
         city=eff_city,
         date=eff_date,
         price=eff_price,
+        viewport=vp if (vp[0] > 0 and vp[1] > 0) else None,
     )
 
     print("=" * 60)

@@ -8,6 +8,7 @@ Mobile-only Damai (`cn.damai`) Android real-device ticket assistant powered by p
 ## Core Commands
 - Sync environment: `uv sync`
 - Run test suite with coverage (`>= 80%`): `uv run pytest`
+- Zero-ADB-injection read-only pre-flight audit: `uv run damai-assist`
 - Check device, config & clock: `uv run damai-check`
 - Measure MTOP server clock offset, ADB one-way dispatch latency & phone clock drift: `uv run damai-clock`
 - Inspect live phone hierarchy: `uv run damai-inspect`

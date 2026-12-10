@@ -16,6 +16,7 @@ damai-calibrate = "damai_appium.cli:main_calibrate"
 damai-check = "damai_appium.cli:main_check"
 damai-inspect = "damai_appium.cli:main_inspect"
 damai-clock = "damai_appium.cli:main_clock"
+damai-assist = "damai_appium.cli:main_assist"
 
 [dependency-groups]
 dev = [
